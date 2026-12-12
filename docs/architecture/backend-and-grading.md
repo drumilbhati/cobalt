@@ -6,7 +6,7 @@ The Remote Control & Grading Plane is responsible for problem distribution, sess
 
 ## 1. Control Plane API
 
-The Control Plane exposes authenticated HTTPS and WebSocket endpoints to the desktop client and B2B review dashboard.
+The Control Plane is built in **Rust (`axum` + PostgreSQL)** inside `services/`, sharing `cobalt-protocol` DTOs and provenance schemas directly with the desktop client. It exposes authenticated HTTPS and WebSocket endpoints to the desktop client and B2B review dashboard.
 
 ### 1.1 Problem Catalog Service
 Manages immutable, versioned problem packages:

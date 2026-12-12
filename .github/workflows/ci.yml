@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format-and-lint:
+    name: Format & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install Linux system dependencies for GPUI
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libvulkan-dev pkg-config
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on headless core crates
+        run: >
+          cargo clippy
+          -p cobalt-protocol
+          -p cobalt-workspace
+          -p cobalt-agent
+          -p cobalt-provenance
+          --all-targets -- -D warnings
+
+      - name: Run headless unit & mock ACP integration tests
+        run: >
+          cargo test
+          -p cobalt-protocol
+          -p cobalt-workspace
+          -p cobalt-agent
+          -p cobalt-provenance
+
+      - name: Check full workspace including GPUI desktop shell
+        run: cargo check --workspace --all-targets

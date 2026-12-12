@@ -1,0 +1,7 @@
+id = "sample-concurrency-bug"
+version = "0.1.0"
+title = "Order Book Lock-Ordering Deadlock"
+archetype = "concurrency"
+language = "rust"
+time_limit_minutes = 45
+public_test_command = ["cargo", "test", "--quiet"]

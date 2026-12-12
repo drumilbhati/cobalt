@@ -1,0 +1,289 @@
+//! Problem workspace management: loading `cobalt.problem.toml`, hydrating an
+//! isolated git repository, capturing lightweight snapshots, generating unified
+//! `.patch` diffs against the base commit, and executing local public tests.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use cobalt_protocol::ProblemManifest;
+use sha2::{Digest, Sha256};
+
+/// Result of running the problem's local public test command.
+#[derive(Debug, Clone)]
+pub struct LocalTestRun {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u64,
+}
+
+/// Active local problem workspace backed by a git repository.
+#[derive(Debug, Clone)]
+pub struct ProblemWorkspace {
+    root: PathBuf,
+    manifest: ProblemManifest,
+    brief_markdown: String,
+    base_commit: String,
+}
+
+impl ProblemWorkspace {
+    /// Opens an existing problem directory, parses `cobalt.problem.toml` and
+    /// `PROBLEM.md`, and initializes a local git baseline if none exists yet.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let manifest_path = root.join("cobalt.problem.toml");
+        let manifest_raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+        let manifest: ProblemManifest =
+            toml::from_str(&manifest_raw).context("failed to parse cobalt.problem.toml")?;
+
+        let brief_path = root.join("PROBLEM.md");
+        let brief_markdown = std::fs::read_to_string(&brief_path).unwrap_or_else(|_| {
+            format!("# {}\n\nNo PROBLEM.md found in workspace.", manifest.title)
+        });
+
+        let base_commit = ensure_git_baseline(&root)?;
+
+        Ok(Self {
+            root,
+            manifest,
+            brief_markdown,
+            base_commit,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn manifest(&self) -> &ProblemManifest {
+        &self.manifest
+    }
+
+    pub fn brief_markdown(&self) -> &str {
+        &self.brief_markdown
+    }
+
+    pub fn base_commit(&self) -> &str {
+        &self.base_commit
+    }
+
+    /// Lists workspace source/test files relative to the workspace root
+    /// (excluding `.git`).
+    pub fn list_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        collect_files(&self.root, &self.root, &mut files)?;
+        files.sort();
+        Ok(files)
+    }
+
+    /// Reads a file relative to the workspace root.
+    pub fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
+        let full = self.root.join(rel_path.as_ref());
+        std::fs::read_to_string(&full).with_context(|| format!("failed to read {}", full.display()))
+    }
+
+    /// Captures a lightweight git tree object hash (`git write-tree` on a temp
+    /// index or working tree snapshot) without mutating HEAD.
+    pub fn capture_tree_snapshot(&self) -> Result<String> {
+        // Stage all tracked/untracked workspace files into a temporary index
+        // so we never clobber the candidate's real git staging area.
+        let temp_index = self.root.join(".git").join("cobalt-snapshot.index");
+        let _ = std::fs::remove_file(&temp_index);
+
+        let add = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["add", "-A"])
+            .output()
+            .context("failed to execute git add for snapshot")?;
+
+        if !add.status.success() {
+            bail!(
+                "git add snapshot failed: {}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+        }
+
+        let tree = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["write-tree"])
+            .output()
+            .context("failed to execute git write-tree")?;
+
+        let _ = std::fs::remove_file(&temp_index);
+
+        if !tree.status.success() {
+            bail!(
+                "git write-tree failed: {}",
+                String::from_utf8_lossy(&tree.stderr)
+            );
+        }
+
+        Ok(String::from_utf8_lossy(&tree.stdout).trim().to_string())
+    }
+
+    /// Generates a unified diff (`.patch`) from `base_commit` to the current
+    /// working tree (including untracked files via temporary index).
+    pub fn generate_unified_patch(&self) -> Result<String> {
+        let temp_index = self.root.join(".git").join("cobalt-patch.index");
+        let _ = std::fs::remove_file(&temp_index);
+
+        let add = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["add", "-A"])
+            .output()
+            .context("failed to stage files for patch generation")?;
+
+        if !add.status.success() {
+            bail!(
+                "git add for patch failed: {}",
+                String::from_utf8_lossy(&add.stderr)
+            );
+        }
+
+        let diff = Command::new("git")
+            .current_dir(&self.root)
+            .env("GIT_INDEX_FILE", &temp_index)
+            .args(["diff", "--cached", &self.base_commit])
+            .output()
+            .context("failed to execute git diff")?;
+
+        let _ = std::fs::remove_file(&temp_index);
+
+        if !diff.status.success() {
+            bail!("git diff failed: {}", String::from_utf8_lossy(&diff.stderr));
+        }
+
+        Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+    }
+
+    /// Computes SHA-256 hex digest of a generated patch string.
+    pub fn patch_sha256(patch: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(patch.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Runs the configured local public test command asynchronously.
+    /// Local test runs are strictly for candidate convenience, never trusted for scoring.
+    pub async fn run_public_tests(&self) -> Result<LocalTestRun> {
+        let (program, args) = self
+            .manifest
+            .public_test_command
+            .split_first()
+            .context("public_test_command is empty")?;
+
+        let start = Instant::now();
+        let output = tokio::process::Command::new(program)
+            .args(args)
+            .current_dir(&self.root)
+            .output()
+            .await
+            .with_context(|| format!("failed to launch public test command `{program}`"))?;
+
+        Ok(LocalTestRun {
+            passed: output.status.success(),
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+fn ensure_git_baseline(root: &Path) -> Result<String> {
+    if !root.join(".git").exists() {
+        run_git(root, &["init"])?;
+        run_git(root, &["config", "user.name", "Cobalt Workspace"])?;
+        run_git(root, &["config", "user.email", "workspace@cobalt.local"])?;
+        run_git(root, &["add", "-A"])?;
+        run_git(root, &["commit", "-m", "cobalt: base problem snapshot"])?;
+    }
+    let head = run_git(root, &["rev-parse", "HEAD"])?;
+    Ok(head.trim().to_string())
+}
+
+fn run_git(root: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run git {:?}", args))?;
+    if !out.status.success() {
+        bail!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_sample_problem(dir: &Path) {
+        std::fs::write(
+            dir.join("cobalt.problem.toml"),
+            r#"
+id = "sample-race"
+version = "1.0.0"
+title = "Sample Concurrency Fix"
+archetype = "concurrency"
+language = "rust"
+time_limit_minutes = 45
+public_test_command = ["echo", "ok"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("PROBLEM.md"), "# Sample Problem\nFix the race.").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n").unwrap();
+    }
+
+    #[test]
+    fn opens_snapshots_and_generates_patch() {
+        let dir = tempdir().unwrap();
+        write_sample_problem(dir.path());
+
+        let ws = ProblemWorkspace::open(dir.path()).unwrap();
+        assert_eq!(ws.manifest().id, "sample-race");
+        let snap1 = ws.capture_tree_snapshot().unwrap();
+
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn value() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let snap2 = ws.capture_tree_snapshot().unwrap();
+        assert_ne!(snap1, snap2);
+
+        let patch = ws.generate_unified_patch().unwrap();
+        assert!(patch.contains("-pub fn value() -> i32 { 1 }"));
+        assert!(patch.contains("+pub fn value() -> i32 { 42 }"));
+    }
+}

@@ -19,18 +19,21 @@ The Cobalt desktop client is a cross-platform native application written in **Ru
 
 ---
 
-## 2. Proposed Cargo Workspace Layout
+## 2. Monorepo & Cargo Workspace Layout
 
 ```text
-crates/
-├── cobalt-app/          # Binary entry point, window lifecycle, app state wiring
-├── cobalt-ui/           # Thin wrapper over gpui + gpui-kit (theme, panes, editor, diff, markdown)
-├── cobalt-workspace/    # Problem repo hydration, git2 snapshots, patch generation, local test runner
-├── cobalt-agent/        # AgentTransport trait, ACP JSON-RPC adapter, PTY/ConPTY adapter, WSL 2 bridge
-├── cobalt-provenance/   # notify file watcher, diff-lineage classifier, signed telemetry log
-├── cobalt-proctor/      # Opt-in ProctorProvider trait + OS-specific modules (B2B only)
-├── cobalt-api/          # Control Plane HTTP/WebSocket client, session & submission DTOs
-└── cobalt-updater/      # Signed update checker and cryptographic verification
+cobalt/
+├── crates/
+│   ├── cobalt-protocol/     # Shared DTOs (sessions, problems, provenance, submissions, defense)
+│   ├── cobalt-app/          # Binary entry point, window lifecycle, app state wiring
+│   ├── cobalt-ui/           # Thin wrapper over gpui-kit (theme, panes, editor, diff, markdown)
+│   ├── cobalt-workspace/    # Problem repo hydration, git snapshots, patch generation, local test runner
+│   ├── cobalt-agent/        # AgentTransport trait, ACP JSON-RPC adapter, PTY/ConPTY adapter, WSL 2 bridge
+│   ├── cobalt-provenance/   # File watcher, diff-lineage classifier, signed telemetry log
+│   ├── cobalt-proctor/      # Opt-in ProctorProvider trait + OS-specific modules (B2B only, Post-MVP)
+│   └── cobalt-updater/      # Signed update checker and cryptographic verification (Phase 4)
+├── services/                # Phase 2: Rust (Axum + Postgres) Control Plane & microVM grading worker
+└── problems/                # Curated repo-scale problem bundles
 ```
 
 ---

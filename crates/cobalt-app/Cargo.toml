@@ -1,0 +1,16 @@
+[package]
+name = "cobalt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cobalt-agent = { path = "../cobalt-agent" }
+cobalt-protocol = { path = "../cobalt-protocol" }
+cobalt-provenance = { path = "../cobalt-provenance" }
+cobalt-ui = { path = "../cobalt-ui" }
+cobalt-workspace = { path = "../cobalt-workspace" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
