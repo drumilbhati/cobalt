@@ -1,0 +1,13 @@
+[package]
+name = "cobalt-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cobalt-protocol = { path = "../cobalt-protocol" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

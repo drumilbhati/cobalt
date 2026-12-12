@@ -19,6 +19,7 @@ use gpui_kit::*;
 use crate::WorkspaceViewModel;
 
 type SignOutCallback = Rc<dyn Fn(&mut App)>;
+type BackToCatalogCallback = Rc<dyn Fn(&mut App)>;
 
 pub struct WorkspaceView {
     model: WorkspaceViewModel,
@@ -26,6 +27,7 @@ pub struct WorkspaceView {
     editor_state: Entity<EditorState>,
     status_message: String,
     is_dark: bool,
+    on_back_to_catalog: BackToCatalogCallback,
     on_sign_out: SignOutCallback,
 }
 
@@ -33,6 +35,7 @@ impl WorkspaceView {
     pub fn new(
         model: WorkspaceViewModel,
         session: Option<AuthSession>,
+        on_back_to_catalog: BackToCatalogCallback,
         on_sign_out: SignOutCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -46,8 +49,23 @@ impl WorkspaceView {
             editor_state,
             status_message: "Ready — ACP agent standby".to_string(),
             is_dark: true,
+            on_back_to_catalog,
             on_sign_out,
         }
+    }
+
+    pub fn load_model(
+        &mut self,
+        model: WorkspaceViewModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code = model.active_file_content.clone();
+        self.model = model;
+        self.editor_state
+            .update(cx, |ed, cx| ed.set_value(code, window, cx));
+        self.status_message = "Workspace hydrated — ready".to_string();
+        cx.notify();
     }
 
     pub fn set_session(&mut self, session: Option<AuthSession>, cx: &mut Context<Self>) {
@@ -129,6 +147,14 @@ impl WorkspaceView {
                                 };
                                 Theme::change(next, Some(window), cx);
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("back-catalog")
+                            .label("Catalog")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cb = this.on_back_to_catalog.clone();
+                                cx.defer(move |cx| (cb)(cx));
                             })),
                     )
                     .child(

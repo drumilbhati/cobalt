@@ -9,12 +9,22 @@ pub struct OAuthClientCreds {
 }
 
 #[derive(Debug, Clone)]
+pub struct MinioConfig {
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AppConfig {
     pub database_url: String,
     pub bind_addr: String,
     pub jwt_secret: String,
     pub github: Option<OAuthClientCreds>,
     pub google: Option<OAuthClientCreds>,
+    pub minio: MinioConfig,
 }
 
 impl AppConfig {
@@ -31,12 +41,25 @@ impl AppConfig {
         let github = read_oauth_pair("GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET");
         let google = read_oauth_pair("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET");
 
+        let minio = MinioConfig {
+            endpoint: std::env::var("MINIO_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:9000".to_string())
+                .trim_end_matches('/')
+                .to_string(),
+            region: std::env::var("MINIO_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
+            bucket: std::env::var("MINIO_BUCKET").unwrap_or_else(|_| "cobalt-bundles".to_string()),
+            access_key: std::env::var("MINIO_ACCESS_KEY").unwrap_or_else(|_| "cobalt".to_string()),
+            secret_key: std::env::var("MINIO_SECRET_KEY")
+                .unwrap_or_else(|_| "cobaltminio".to_string()),
+        };
+
         Ok(Self {
             database_url,
             bind_addr,
             jwt_secret,
             github,
             google,
+            minio,
         })
     }
 }

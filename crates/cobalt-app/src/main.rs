@@ -1,19 +1,22 @@
 //! Cobalt Desktop Client entry point.
 //!
 //! Restores any active Cobalt platform session (or launches on the dark-themed
-//! Auth screen), connects to the Control Plane when `COBALT_API_URL` is set
-//! (or uses Local Dev mode when unset), and launches the GPUI shell.
+//! Auth screen), loads the Problem Catalog from PostgreSQL/Control Plane,
+//! downloads and verifies problem `.tar.gz` bundles from MinIO, and launches
+//! the GPUI shell.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
 };
-use cobalt_protocol::{AuthSession, OAuthProvider};
+use cobalt_protocol::{AuthSession, OAuthProvider, ProblemArchetype, ProblemSummary};
 use cobalt_provenance::ProvenanceEngine;
-use cobalt_ui::{AuthHandler, WorkspaceViewModel};
+use cobalt_ui::{AuthHandler, CatalogHandler, WorkspaceViewModel};
+use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
 use cobalt_workspace::ProblemWorkspace;
 use tokio::runtime::Runtime;
 use uuid::Uuid;
@@ -25,7 +28,7 @@ enum AuthDispatcher {
 
 struct AppAuthHandler {
     dispatcher: AuthDispatcher,
-    runtime: Runtime,
+    runtime: Arc<Runtime>,
     api_url: Option<String>,
 }
 
@@ -108,10 +111,151 @@ impl AuthHandler for AppAuthHandler {
     }
 }
 
+struct AppCatalogHandler {
+    client: Option<ControlPlaneClient>,
+    runtime: Arc<Runtime>,
+}
+
+impl CatalogHandler for AppCatalogHandler {
+    fn list_problems(
+        &self,
+        access_token: &str,
+    ) -> std::result::Result<Vec<ProblemSummary>, String> {
+        match &self.client {
+            Some(client) => self
+                .runtime
+                .block_on(client.list_problems(access_token))
+                .map_err(|e| format!("{e:#}")),
+            None => list_local_dev_problems().map_err(|e| format!("{e:#}")),
+        }
+    }
+
+    fn start_problem(
+        &self,
+        access_token: &str,
+        problem: ProblemSummary,
+    ) -> std::result::Result<WorkspaceViewModel, String> {
+        let (session_id, workspace) = match &self.client {
+            Some(client) => self
+                .runtime
+                .block_on(async {
+                    let session = client.create_session(access_token, problem.id).await?;
+                    let bundle = client.get_session_bundle(access_token, session.id).await?;
+                    let bytes = client.download_bundle_bytes(&bundle.download_url).await?;
+                    let ws = hydrate_from_tar_gz(
+                        session.id,
+                        &bytes,
+                        &bundle.sha256_hex,
+                        &default_workspace_cache_root(),
+                    )?;
+                    Ok::<_, anyhow::Error>((session.id, ws))
+                })
+                .map_err(|e| format!("{e:#}"))?,
+            None => {
+                let dir = PathBuf::from("problems").join(&problem.slug);
+                let ws = ProblemWorkspace::open(&dir).map_err(|e| format!("{e:#}"))?;
+                (Uuid::new_v4(), ws)
+            }
+        };
+
+        build_workspace_view_model(session_id, &workspace).map_err(|e| format!("{e:#}"))
+    }
+}
+
+fn build_workspace_view_model(
+    session_id: Uuid,
+    workspace: &ProblemWorkspace,
+) -> Result<WorkspaceViewModel> {
+    let provenance = ProvenanceEngine::new(
+        session_id,
+        workspace.manifest().id.clone(),
+        workspace.base_commit().to_string(),
+    );
+
+    let files: Vec<String> = workspace
+        .list_files()?
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    let active_file = files
+        .iter()
+        .find(|f| {
+            !f.ends_with(".md")
+                && !f.ends_with(".toml")
+                && !f.ends_with(".lock")
+                && (f.starts_with("src/") || f.starts_with("src\\"))
+        })
+        .or_else(|| files.iter().find(|f| f.ends_with(".rs")))
+        .cloned()
+        .unwrap_or_else(|| "PROBLEM.md".to_string());
+
+    let active_file_content = workspace
+        .read_file(&active_file)
+        .unwrap_or_else(|_| String::new());
+
+    let unified_diff = workspace.generate_unified_patch().unwrap_or_default();
+
+    Ok(WorkspaceViewModel {
+        problem_title: workspace.manifest().title.clone(),
+        time_remaining_label: format!("{}:00", workspace.manifest().time_limit_minutes),
+        brief_markdown: workspace.brief_markdown().to_string(),
+        files,
+        active_file,
+        active_file_content,
+        unified_diff,
+        agent_transcript: vec![
+            "[ACP] Ready to connect to local agent (agy-acp / mock-acp-agent).".to_string(),
+        ],
+        provenance_summary: format!(
+            "Provenance active • {} events • base {}",
+            provenance.events().len(),
+            &workspace.base_commit()[..workspace.base_commit().len().min(8)]
+        ),
+    })
+}
+
+fn list_local_dev_problems() -> Result<Vec<ProblemSummary>> {
+    let root = PathBuf::from("problems");
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&root)? {
+        let dir = entry?.path();
+        if !dir.is_dir() || !dir.join("cobalt.problem.toml").exists() {
+            continue;
+        }
+        if let Ok(ws) = ProblemWorkspace::open(&dir) {
+            let m = ws.manifest();
+            out.push(ProblemSummary {
+                id: Uuid::new_v4(),
+                slug: m.id.clone(),
+                title: m.title.clone(),
+                archetype: m.archetype,
+                primary_language: m.language.clone(),
+                difficulty: "medium".to_string(),
+                latest_version: m.version.clone(),
+                time_limit_minutes: m.time_limit_minutes,
+                runtime_image: match m.archetype {
+                    ProblemArchetype::Concurrency
+                    | ProblemArchetype::Idempotency
+                    | ProblemArchetype::PerformanceRegression
+                    | ProblemArchetype::ContractExtension => {
+                        format!("cobalt-{}:latest", m.language)
+                    }
+                },
+            });
+        }
+    }
+    out.sort_by(|a, b| a.slug.cmp(&b.slug));
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    let runtime = Runtime::new()?;
+    let runtime = Arc::new(Runtime::new()?);
     let store = FileTokenStore::new(FileTokenStore::default_path());
     let use_local_dev = std::env::var("COBALT_LOCAL_DEV_AUTH")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -136,6 +280,11 @@ fn main() -> Result<()> {
         None => AuthDispatcher::LocalDev(AuthManager::new(store, LocalDevAuthBackend)),
     };
 
+    let catalog_handler = Arc::new(AppCatalogHandler {
+        client: api_url.as_ref().map(ControlPlaneClient::new),
+        runtime: runtime.clone(),
+    });
+
     let auth_handler = Arc::new(AppAuthHandler {
         dispatcher,
         runtime,
@@ -143,55 +292,6 @@ fn main() -> Result<()> {
     });
     let initial_session = auth_handler.restore_session();
 
-    let problem_dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("problems/sample-concurrency-bug"));
-
-    let workspace = ProblemWorkspace::open(&problem_dir)?;
-    let session_id = Uuid::new_v4();
-    let provenance = ProvenanceEngine::new(
-        session_id,
-        workspace.manifest().id.clone(),
-        workspace.base_commit().to_string(),
-    );
-
-    let files: Vec<String> = workspace
-        .list_files()?
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-
-    let active_file = files
-        .iter()
-        .find(|f| f.ends_with(".rs"))
-        .cloned()
-        .unwrap_or_else(|| "PROBLEM.md".to_string());
-
-    let active_file_content = workspace
-        .read_file(&active_file)
-        .unwrap_or_else(|_| String::new());
-
-    let unified_diff = workspace.generate_unified_patch().unwrap_or_default();
-
-    let view_model = WorkspaceViewModel {
-        problem_title: workspace.manifest().title.clone(),
-        time_remaining_label: format!("{}:00", workspace.manifest().time_limit_minutes),
-        brief_markdown: workspace.brief_markdown().to_string(),
-        files,
-        active_file,
-        active_file_content,
-        unified_diff,
-        agent_transcript: vec![
-            "[ACP] Ready to connect to local agent (agy-acp / mock-acp-agent).".to_string(),
-        ],
-        provenance_summary: format!(
-            "Provenance active • {} events • base {}",
-            provenance.events().len(),
-            &workspace.base_commit()[..workspace.base_commit().len().min(8)]
-        ),
-    };
-
-    cobalt_ui::run_desktop_app(initial_session, view_model, auth_handler);
+    cobalt_ui::run_desktop_app(initial_session, auth_handler, catalog_handler);
     Ok(())
 }

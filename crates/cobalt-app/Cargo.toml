@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+cobalt-api = { path = "../cobalt-api" }
 cobalt-auth = { path = "../cobalt-auth" }
 cobalt-protocol = { path = "../cobalt-protocol" }
 cobalt-provenance = { path = "../cobalt-provenance" }

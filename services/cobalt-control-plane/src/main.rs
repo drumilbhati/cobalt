@@ -1,16 +1,22 @@
-//! Cobalt Control Plane API Server (Axum + PostgreSQL).
+//! Cobalt Control Plane API Server (Axum + PostgreSQL + MinIO).
 
 mod config;
 mod jwt;
 mod oauth;
+mod packager;
 mod routes;
+mod storage;
+
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
-use tracing::info;
+use tracing::{info, warn};
 
 use config::AppConfig;
+use packager::sync_problems_dir;
 use routes::{build_router, AppState};
+use storage::MinioStore;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,7 +33,7 @@ async fn main() -> Result<()> {
         .max_connections(10)
         .connect(&config.database_url)
         .await
-        .context("failed to connect to PostgreSQL (is `docker compose up -d` running?)")?;
+        .context("failed to connect to PostgreSQL (is `docker-compose up -d` running?)")?;
 
     info!("running PostgreSQL migrations...");
     sqlx::migrate!("./migrations")
@@ -35,17 +41,36 @@ async fn main() -> Result<()> {
         .await
         .context("failed to apply database migrations")?;
 
+    let http = reqwest::Client::new();
+    let storage = MinioStore::new(config.minio.clone(), http.clone());
+
+    let problems_dir = std::env::var("COBALT_PROBLEMS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("problems"));
+
+    match sync_problems_dir(&problems_dir, &pool, &storage).await {
+        Ok(count) => info!(count, bucket = %storage.bucket(), "MinIO problem catalog synced"),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed syncing problems to MinIO on startup (is MinIO running on :9000?)"
+            );
+        }
+    }
+
     let addr = config.bind_addr.clone();
     info!(
         github_configured = config.github.is_some(),
         google_configured = config.google.is_some(),
+        minio_endpoint = %config.minio.endpoint,
         "cobalt-control-plane listening on http://{addr}"
     );
 
     let app = build_router(AppState {
         pool,
         config,
-        http: reqwest::Client::new(),
+        http,
+        storage,
     });
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;

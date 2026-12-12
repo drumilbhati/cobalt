@@ -2,6 +2,8 @@
 //! isolated git repository, capturing lightweight snapshots, generating unified
 //! `.patch` diffs against the base commit, and executing local public tests.
 
+pub mod bundle;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;

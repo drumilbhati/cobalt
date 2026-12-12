@@ -995,10 +995,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobalt-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cobalt-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "cobalt-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cobalt-api",
  "cobalt-auth",
  "cobalt-protocol",
  "cobalt-provenance",
@@ -1036,14 +1049,18 @@ dependencies = [
  "chrono",
  "cobalt-protocol",
  "dotenvy",
+ "flate2",
  "hex",
+ "hmac",
  "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -1090,13 +1107,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cobalt-protocol",
+ "flate2",
  "hex",
- "serde",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
+ "uuid",
 ]
 
 [[package]]

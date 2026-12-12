@@ -44,6 +44,7 @@ jobs:
           cargo clippy
           -p cobalt-protocol
           -p cobalt-auth
+          -p cobalt-api
           -p cobalt-control-plane
           -p cobalt-workspace
           -p cobalt-agent
@@ -55,6 +56,7 @@ jobs:
           cargo test
           -p cobalt-protocol
           -p cobalt-auth
+          -p cobalt-api
           -p cobalt-control-plane
           -p cobalt-workspace
           -p cobalt-agent

@@ -132,6 +132,50 @@ pub struct ProblemManifest {
     pub public_test_command: Vec<String>,
 }
 
+/// Public catalog listing entry returned by `GET /v1/problems`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemSummary {
+    pub id: Uuid,
+    pub slug: String,
+    pub title: String,
+    pub archetype: ProblemArchetype,
+    pub primary_language: String,
+    pub difficulty: String,
+    pub latest_version: String,
+    pub time_limit_minutes: u32,
+    pub runtime_image: String,
+}
+
+/// Request sent to `POST /v1/sessions` to start a problem session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionRequest {
+    pub problem_id: Uuid,
+}
+
+/// Active assessment session returned by `POST /v1/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssessmentSession {
+    pub id: Uuid,
+    pub problem_id: Uuid,
+    pub problem_version_id: Uuid,
+    pub problem_slug: String,
+    pub problem_title: String,
+    pub state: SessionState,
+    pub mode: SessionMode,
+    pub time_limit_minutes: u32,
+    pub expires_at: DateTime<Utc>,
+    pub provenance_hmac_key_hex: String,
+}
+
+/// Pre-signed MinIO bundle download descriptor returned by `GET /v1/sessions/{id}/bundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBundleResponse {
+    pub session_id: Uuid,
+    pub download_url: String,
+    pub sha256_hex: String,
+    pub base_commit_sha: String,
+}
+
 /// Classification assigned by the Provenance & Diff-Lineage Engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

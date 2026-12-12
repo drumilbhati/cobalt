@@ -1,14 +1,17 @@
-//! Axum HTTP routes for Cobalt authentication backed by PostgreSQL.
+//! Axum HTTP routes for Cobalt authentication, catalog, and sessions
+//! backed by PostgreSQL + MinIO.
 
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use cobalt_protocol::{
-    AuthResponse, AuthSession, AuthenticatedUser, B2bInviteRedeemRequest, LogoutRequest,
-    OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig, RefreshTokenRequest, SessionMode,
+    AssessmentSession, AuthResponse, AuthSession, AuthenticatedUser, B2bInviteRedeemRequest,
+    CreateSessionRequest, LogoutRequest, OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig,
+    ProblemArchetype, ProblemSummary, RefreshTokenRequest, SessionBundleResponse, SessionMode,
+    SessionState,
 };
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -17,14 +20,16 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::jwt::{hash_token, mint_access_token, verify_access_token};
+use crate::jwt::{hash_token, mint_access_token, verify_access_token, JwtClaims};
 use crate::oauth::exchange_oauth_code;
+use crate::storage::MinioStore;
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub config: AppConfig,
     pub http: reqwest::Client,
+    pub storage: MinioStore,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -36,6 +41,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(refresh_session))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/auth/me", get(me))
+        .route("/v1/problems", get(list_problems))
+        .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions/{id}/bundle", get(get_session_bundle))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -434,6 +442,17 @@ async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AuthenticatedUser>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    Ok(Json(AuthenticatedUser {
+        id: claims.sub,
+        email: claims.email,
+        display_name: claims.display_name,
+        provider: None,
+    }))
+}
+
+fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<JwtClaims, ApiError> {
     let auth_header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -442,13 +461,168 @@ async fn me(
         .strip_prefix("Bearer ")
         .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "Missing Bearer token"))?;
 
-    let claims = verify_access_token(&state.config.jwt_secret, token)
-        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
+    verify_access_token(&state.config.jwt_secret, token)
+        .map_err(|_| ApiError::new(StatusCode::UNAUTHORIZED, "Invalid or expired token"))
+}
 
-    Ok(Json(AuthenticatedUser {
-        id: claims.sub,
-        email: claims.email,
-        display_name: claims.display_name,
-        provider: None,
+async fn list_problems(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProblemSummary>>, ApiError> {
+    let _claims = authenticate(&state, &headers)?;
+
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (p.id)
+                p.id, p.slug, p.title, p.archetype, p.primary_language, p.difficulty,
+                pv.version, pv.time_limit_minutes, pv.runtime_image
+         FROM problems p
+         JOIN problem_versions pv ON pv.problem_id = p.id
+         WHERE p.published = true
+         ORDER BY p.id, pv.created_at DESC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let archetype_str: String = row.get("archetype");
+        let archetype = parse_archetype(&archetype_str);
+        let time_limit: i32 = row.get("time_limit_minutes");
+        out.push(ProblemSummary {
+            id: row.get("id"),
+            slug: row.get("slug"),
+            title: row.get("title"),
+            archetype,
+            primary_language: row.get("primary_language"),
+            difficulty: row.get("difficulty"),
+            latest_version: row.get("version"),
+            time_limit_minutes: time_limit.max(1) as u32,
+            runtime_image: row.get("runtime_image"),
+        });
+    }
+    Ok(Json(out))
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<Json<AssessmentSession>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let row = sqlx::query(
+        "SELECT p.id AS problem_id, p.slug, p.title, pv.id AS version_id, pv.time_limit_minutes
+         FROM problems p
+         JOIN problem_versions pv ON pv.problem_id = p.id
+         WHERE p.id = $1 AND p.published = true
+         ORDER BY pv.created_at DESC
+         LIMIT 1",
+    )
+    .bind(req.problem_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let Some(problem) = row else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Problem not found"));
+    };
+
+    let session_id = Uuid::new_v4();
+    let problem_version_id: Uuid = problem.get("version_id");
+    let problem_slug: String = problem.get("slug");
+    let problem_title: String = problem.get("title");
+    let time_limit: i32 = problem.get("time_limit_minutes");
+    let expires_at = Utc::now() + Duration::minutes(i64::from(time_limit));
+
+    let mode_str = match claims.mode {
+        SessionMode::B2cPractice => "b2c_practice",
+        SessionMode::B2bAssessment => "b2b_assessment",
+    };
+
+    // Per-session ephemeral HMAC key for signing provenance telemetry logs.
+    let hmac_key_hex = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, problem_version_id, mode, state, provenance_hmac_key_hex, expires_at)
+         VALUES ($1, $2, $3, $4, 'active', $5, $6)",
+    )
+    .bind(session_id)
+    .bind(claims.sub)
+    .bind(problem_version_id)
+    .bind(mode_str)
+    .bind(&hmac_key_hex)
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(AssessmentSession {
+        id: session_id,
+        problem_id: req.problem_id,
+        problem_version_id,
+        problem_slug,
+        problem_title,
+        state: SessionState::Active,
+        mode: claims.mode,
+        time_limit_minutes: time_limit.max(1) as u32,
+        expires_at,
+        provenance_hmac_key_hex: hmac_key_hex,
     }))
+}
+
+async fn get_session_bundle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<Uuid>,
+) -> Result<Json<SessionBundleResponse>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let row = sqlx::query(
+        "SELECT s.user_id, pv.candidate_bundle_key, pv.candidate_bundle_sha256, pv.base_commit_sha
+         FROM sessions s
+         JOIN problem_versions pv ON pv.id = s.problem_version_id
+         WHERE s.id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let Some(rec) = row else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Session not found"));
+    };
+
+    let owner_id: Uuid = rec.get("user_id");
+    if owner_id != claims.sub {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Session does not belong to authenticated user",
+        ));
+    }
+
+    let key: String = rec.get("candidate_bundle_key");
+    let sha256_hex: String = rec.get("candidate_bundle_sha256");
+    let base_commit_sha: String = rec.get("base_commit_sha");
+
+    let download_url = state
+        .storage
+        .presign_get_url(&key, 900)
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(SessionBundleResponse {
+        session_id,
+        download_url,
+        sha256_hex,
+        base_commit_sha,
+    }))
+}
+
+fn parse_archetype(s: &str) -> ProblemArchetype {
+    match s {
+        "idempotency" => ProblemArchetype::Idempotency,
+        "performance_regression" => ProblemArchetype::PerformanceRegression,
+        "contract_extension" => ProblemArchetype::ContractExtension,
+        _ => ProblemArchetype::Concurrency,
+    }
 }

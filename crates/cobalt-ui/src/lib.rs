@@ -4,16 +4,18 @@
 //! pre-1.0 upstream API churn never leaks into feature or domain crates.
 
 mod auth_view;
+mod catalog_view;
 mod workspace_view;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cobalt_protocol::{AuthSession, OAuthProvider};
+use cobalt_protocol::{AuthSession, OAuthProvider, ProblemSummary};
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use auth_view::AuthView;
+use catalog_view::CatalogView;
 use workspace_view::WorkspaceView;
 
 /// Callback bridge injected by `cobalt-app` so `cobalt-ui` never depends
@@ -29,8 +31,18 @@ pub trait AuthHandler: Send + Sync + 'static {
     fn sign_out(&self) -> Result<(), String>;
 }
 
+/// Callback bridge for listing problems and hydrating a MinIO session bundle.
+pub trait CatalogHandler: Send + Sync + 'static {
+    fn list_problems(&self, access_token: &str) -> Result<Vec<ProblemSummary>, String>;
+    fn start_problem(
+        &self,
+        access_token: &str,
+        problem: ProblemSummary,
+    ) -> Result<WorkspaceViewModel, String>;
+}
+
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct WorkspaceViewModel {
     pub problem_title: String,
     pub time_remaining_label: String,
@@ -43,19 +55,20 @@ pub struct WorkspaceViewModel {
     pub provenance_summary: String,
 }
 
-/// Root screen router switching cleanly between `AuthView` and `WorkspaceView`.
+/// Root screen router switching cleanly across `AuthView` -> `CatalogView` -> `WorkspaceView`.
 pub struct CobaltAppView {
     session: Option<AuthSession>,
-    auth_handler: Arc<dyn AuthHandler>,
+    workspace_active: bool,
     auth_view: Entity<AuthView>,
+    catalog_view: Entity<CatalogView>,
     workspace_view: Entity<WorkspaceView>,
 }
 
 impl CobaltAppView {
     pub fn new(
         initial_session: Option<AuthSession>,
-        model: WorkspaceViewModel,
         auth_handler: Arc<dyn AuthHandler>,
+        catalog_handler: Arc<dyn CatalogHandler>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -63,9 +76,34 @@ impl CobaltAppView {
         let on_authenticated = Rc::new(move |session: AuthSession, cx: &mut App| {
             let _ = app_handle_login.update(cx, |this, cx| {
                 this.session = Some(session.clone());
+                this.workspace_active = false;
+                this.catalog_view.update(cx, |cat, cx| {
+                    cat.set_session_and_refresh(Some(session.clone()), cx);
+                });
                 this.workspace_view.update(cx, |ws, cx| {
                     ws.set_session(Some(session), cx);
                 });
+                cx.notify();
+            });
+        });
+
+        let app_handle_open_ws = cx.entity().downgrade();
+        let on_open_workspace = Rc::new(
+            move |model: WorkspaceViewModel, window: &mut Window, cx: &mut App| {
+                let _ = app_handle_open_ws.update(cx, |this, cx| {
+                    this.workspace_active = true;
+                    this.workspace_view.update(cx, |ws, cx| {
+                        ws.load_model(model, window, cx);
+                    });
+                    cx.notify();
+                });
+            },
+        );
+
+        let app_handle_back = cx.entity().downgrade();
+        let on_back_to_catalog = Rc::new(move |cx: &mut App| {
+            let _ = app_handle_back.update(cx, |this, cx| {
+                this.workspace_active = false;
                 cx.notify();
             });
         });
@@ -82,6 +120,10 @@ impl CobaltAppView {
                     .await;
                 let _ = app_handle.update(cx, |this, cx| {
                     this.session = None;
+                    this.workspace_active = false;
+                    this.catalog_view.update(cx, |cat, cx| {
+                        cat.set_session_and_refresh(None, cx);
+                    });
                     cx.notify();
                 });
             })
@@ -90,13 +132,31 @@ impl CobaltAppView {
 
         let auth_view =
             cx.new(|cx| AuthView::new(auth_handler.clone(), on_authenticated, window, cx));
-        let workspace_view = cx
-            .new(|cx| WorkspaceView::new(model, initial_session.clone(), on_sign_out, window, cx));
+        let catalog_view = cx.new(|cx| {
+            CatalogView::new(
+                catalog_handler,
+                initial_session.clone(),
+                on_open_workspace,
+                on_sign_out.clone(),
+                cx,
+            )
+        });
+        let workspace_view = cx.new(|cx| {
+            WorkspaceView::new(
+                WorkspaceViewModel::default(),
+                initial_session.clone(),
+                on_back_to_catalog,
+                on_sign_out,
+                window,
+                cx,
+            )
+        });
 
         Self {
             session: initial_session,
-            auth_handler,
+            workspace_active: false,
             auth_view,
+            catalog_view,
             workspace_view,
         }
     }
@@ -104,20 +164,21 @@ impl CobaltAppView {
 
 impl Render for CobaltAppView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = &self.auth_handler;
-        if self.session.is_some() {
+        if self.session.is_none() {
+            self.auth_view.clone().into_any_element()
+        } else if self.workspace_active {
             self.workspace_view.clone().into_any_element()
         } else {
-            self.auth_view.clone().into_any_element()
+            self.catalog_view.clone().into_any_element()
         }
     }
 }
 
-/// Boots the native GPUI application window hosting the Cobalt auth & workspace router.
+/// Boots the native GPUI application window hosting the Cobalt auth, catalog & workspace router.
 pub fn run_desktop_app(
     initial_session: Option<AuthSession>,
-    initial_model: WorkspaceViewModel,
     auth_handler: Arc<dyn AuthHandler>,
+    catalog_handler: Arc<dyn CatalogHandler>,
 ) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -134,12 +195,12 @@ pub fn run_desktop_app(
                 ..Default::default()
             };
 
-            let model = initial_model.clone();
             let session = initial_session.clone();
-            let handler = auth_handler.clone();
+            let auth = auth_handler.clone();
+            let catalog = catalog_handler.clone();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| CobaltAppView::new(session, model, handler, window, cx))
+                cx.new(|cx| CobaltAppView::new(session, auth, catalog, window, cx))
             })
             .detach_and_log_err(cx);
         });
