@@ -32,15 +32,22 @@ pub struct ProblemWorkspace {
 }
 
 impl ProblemWorkspace {
+    /// Parses `cobalt.problem.toml` from `root` without initializing a git baseline.
+    pub fn read_manifest(root: impl AsRef<Path>) -> Result<ProblemManifest> {
+        let manifest_path = root.as_ref().join("cobalt.problem.toml");
+        let manifest_raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+        let mut manifest: ProblemManifest =
+            toml::from_str(&manifest_raw).context("failed to parse cobalt.problem.toml")?;
+        manifest.language = manifest.language.trim().to_ascii_lowercase();
+        Ok(manifest)
+    }
+
     /// Opens an existing problem directory, parses `cobalt.problem.toml` and
     /// `PROBLEM.md`, and initializes a local git baseline if none exists yet.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
-        let manifest_path = root.join("cobalt.problem.toml");
-        let manifest_raw = std::fs::read_to_string(&manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-        let manifest: ProblemManifest =
-            toml::from_str(&manifest_raw).context("failed to parse cobalt.problem.toml")?;
+        let manifest = Self::read_manifest(&root)?;
 
         let brief_path = root.join("PROBLEM.md");
         let brief_markdown = std::fs::read_to_string(&brief_path).unwrap_or_else(|_| {

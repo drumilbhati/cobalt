@@ -1,0 +1,8 @@
+[weights]
+correctness_and_perf = 0.50
+process_and_provenance = 0.25
+code_defense = 0.25
+
+[hidden]
+command = ["python3", "-m", "unittest", "discover", "-s", "tests/hidden", "-v"]
+timeout_seconds = 30

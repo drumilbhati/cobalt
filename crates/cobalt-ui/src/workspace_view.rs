@@ -14,6 +14,7 @@ use gpui_kit::component::{
     theme::{Theme, ThemeMode},
     ActiveTheme as _, StyledExt as _,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::WorkspaceViewModel;
@@ -104,6 +105,20 @@ impl WorkspaceView {
                     .gap_3()
                     .items_center()
                     .child(Label::new(format!("Cobalt — {}", self.model.problem_title)))
+                    .when(!self.model.language.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(cx.theme().muted)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(cx.theme().accent)
+                                .child(self.model.language.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .px_2()

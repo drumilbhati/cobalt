@@ -1,0 +1,7 @@
+id = "log-compactor-perf-go"
+version = "0.1.0"
+title = "Streaming Log Compactor Performance Regression"
+archetype = "performance_regression"
+language = "python"
+time_limit_minutes = 45
+public_test_command = ["python3", "-m", "unittest", "discover", "-s", "tests/public", "-v"]

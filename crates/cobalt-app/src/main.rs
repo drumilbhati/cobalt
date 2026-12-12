@@ -5,7 +5,8 @@
 //! downloads and verifies problem `.tar.gz` bundles from MinIO, and launches
 //! the GPUI shell.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -13,7 +14,9 @@ use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
 };
-use cobalt_protocol::{AuthSession, OAuthProvider, ProblemArchetype, ProblemSummary};
+use cobalt_protocol::{
+    AuthSession, OAuthProvider, ProblemLanguageOption, ProblemManifest, ProblemSummary,
+};
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{AuthHandler, CatalogHandler, WorkspaceViewModel};
 use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
@@ -134,12 +137,16 @@ impl CatalogHandler for AppCatalogHandler {
         &self,
         access_token: &str,
         problem: ProblemSummary,
+        language: String,
     ) -> std::result::Result<WorkspaceViewModel, String> {
+        let mut shared_brief_override: Option<String> = None;
         let (session_id, workspace) = match &self.client {
             Some(client) => self
                 .runtime
                 .block_on(async {
-                    let session = client.create_session(access_token, problem.id).await?;
+                    let session = client
+                        .create_session(access_token, problem.id, &language)
+                        .await?;
                     let bundle = client.get_session_bundle(access_token, session.id).await?;
                     let bytes = client.download_bundle_bytes(&bundle.download_url).await?;
                     let ws = hydrate_from_tar_gz(
@@ -152,13 +159,30 @@ impl CatalogHandler for AppCatalogHandler {
                 })
                 .map_err(|e| format!("{e:#}"))?,
             None => {
-                let dir = PathBuf::from("problems").join(&problem.slug);
+                let slug_root = PathBuf::from("problems").join(&problem.slug);
+                let lang_dir = slug_root.join("languages").join(&language);
+                let dir = if lang_dir.join("cobalt.problem.toml").exists() {
+                    if !lang_dir.join("PROBLEM.md").exists()
+                        && slug_root.join("PROBLEM.md").is_file()
+                    {
+                        shared_brief_override =
+                            std::fs::read_to_string(slug_root.join("PROBLEM.md")).ok();
+                    }
+                    lang_dir
+                } else {
+                    slug_root
+                };
                 let ws = ProblemWorkspace::open(&dir).map_err(|e| format!("{e:#}"))?;
                 (Uuid::new_v4(), ws)
             }
         };
 
-        build_workspace_view_model(session_id, &workspace).map_err(|e| format!("{e:#}"))
+        let mut model =
+            build_workspace_view_model(session_id, &workspace).map_err(|e| format!("{e:#}"))?;
+        if let Some(brief) = shared_brief_override {
+            model.brief_markdown = brief;
+        }
+        Ok(model)
     }
 }
 
@@ -178,15 +202,13 @@ fn build_workspace_view_model(
         .map(|p| p.display().to_string())
         .collect();
 
+    let source_exts = [".rs", ".py", ".go", ".ts", ".js", ".java", ".cpp"];
+    let is_source_file = |f: &str| source_exts.iter().any(|ext| f.ends_with(ext));
+
     let active_file = files
         .iter()
-        .find(|f| {
-            !f.ends_with(".md")
-                && !f.ends_with(".toml")
-                && !f.ends_with(".lock")
-                && (f.starts_with("src/") || f.starts_with("src\\"))
-        })
-        .or_else(|| files.iter().find(|f| f.ends_with(".rs")))
+        .find(|f| is_source_file(f) && (f.starts_with("src/") || f.starts_with("src\\")))
+        .or_else(|| files.iter().find(|f| is_source_file(f)))
         .cloned()
         .unwrap_or_else(|| "PROBLEM.md".to_string());
 
@@ -198,6 +220,7 @@ fn build_workspace_view_model(
 
     Ok(WorkspaceViewModel {
         problem_title: workspace.manifest().title.clone(),
+        language: workspace.manifest().language.clone(),
         time_remaining_label: format!("{}:00", workspace.manifest().time_limit_minutes),
         brief_markdown: workspace.brief_markdown().to_string(),
         files,
@@ -215,20 +238,62 @@ fn build_workspace_view_model(
     })
 }
 
+fn read_manifest_from_dir(dir: &Path) -> Option<ProblemManifest> {
+    ProblemWorkspace::read_manifest(dir).ok()
+}
+
+fn default_runtime_image_label(language: &str) -> String {
+    match language.to_ascii_lowercase().as_str() {
+        "rust" => "cobalt-rust:1.100",
+        "python" | "py" => "cobalt-python:3.12",
+        "typescript" | "ts" | "javascript" | "js" => "cobalt-node:22",
+        "go" | "golang" => "cobalt-go:1.24",
+        "java" => "cobalt-java:21",
+        "cpp" | "c++" | "c" => "cobalt-cpp:18",
+        _ => "cobalt-polyglot:latest",
+    }
+    .to_string()
+}
+
 fn list_local_dev_problems() -> Result<Vec<ProblemSummary>> {
     let root = PathBuf::from("problems");
     if !root.exists() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
+
+    let mut manifests = Vec::new();
     for entry in std::fs::read_dir(&root)? {
         let dir = entry?.path();
-        if !dir.is_dir() || !dir.join("cobalt.problem.toml").exists() {
+        if !dir.is_dir() {
             continue;
         }
-        if let Ok(ws) = ProblemWorkspace::open(&dir) {
-            let m = ws.manifest();
-            out.push(ProblemSummary {
+        let languages_dir = dir.join("languages");
+        if languages_dir.is_dir() {
+            for lang_entry in std::fs::read_dir(&languages_dir)? {
+                let lang_dir = lang_entry?.path();
+                if lang_dir.is_dir() {
+                    if let Some(m) = read_manifest_from_dir(&lang_dir) {
+                        manifests.push(m);
+                    }
+                }
+            }
+        } else if let Some(m) = read_manifest_from_dir(&dir) {
+            manifests.push(m);
+        }
+    }
+
+    let mut grouped: BTreeMap<String, ProblemSummary> = BTreeMap::new();
+    for m in manifests {
+        let runtime_image = default_runtime_image_label(&m.language);
+        let option = ProblemLanguageOption {
+            language: m.language.clone(),
+            latest_version: m.version.clone(),
+            time_limit_minutes: m.time_limit_minutes,
+            runtime_image: runtime_image.clone(),
+        };
+        let entry = grouped
+            .entry(m.id.clone())
+            .or_insert_with(|| ProblemSummary {
                 id: Uuid::new_v4(),
                 slug: m.id.clone(),
                 title: m.title.clone(),
@@ -237,18 +302,17 @@ fn list_local_dev_problems() -> Result<Vec<ProblemSummary>> {
                 difficulty: "medium".to_string(),
                 latest_version: m.version.clone(),
                 time_limit_minutes: m.time_limit_minutes,
-                runtime_image: match m.archetype {
-                    ProblemArchetype::Concurrency
-                    | ProblemArchetype::Idempotency
-                    | ProblemArchetype::PerformanceRegression
-                    | ProblemArchetype::ContractExtension => {
-                        format!("cobalt-{}:latest", m.language)
-                    }
-                },
+                runtime_image,
+                available_languages: Vec::new(),
             });
-        }
+        entry.available_languages.push(option);
     }
-    out.sort_by(|a, b| a.slug.cmp(&b.slug));
+
+    let mut out: Vec<ProblemSummary> = grouped.into_values().collect();
+    for p in &mut out {
+        p.available_languages
+            .sort_by(|a, b| a.language.cmp(&b.language));
+    }
     Ok(out)
 }
 

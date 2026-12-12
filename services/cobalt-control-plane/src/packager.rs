@@ -44,25 +44,17 @@ pub async fn sync_problems_dir(
     storage.ensure_bucket().await?;
 
     let mut synced = 0usize;
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(problems_root)?
-        .filter_map(|e| e.ok().map(|d| d.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    entries.sort();
-
-    for dir in entries {
-        if !dir.join("cobalt.problem.toml").exists() {
-            continue;
-        }
-        match package_problem_dir(&dir) {
+    let variants = discover_problem_variants(problems_root)?;
+    for (variant_dir, shared_root) in variants {
+        match package_language_variant(&variant_dir, shared_root.as_deref()) {
             Ok(pkg) => {
                 let candidate_key = format!(
-                    "candidate/{}/{}/bundle.tar.gz",
-                    pkg.manifest.id, pkg.manifest.version
+                    "candidate/{}/{}/{}/bundle.tar.gz",
+                    pkg.manifest.id, pkg.manifest.language, pkg.manifest.version
                 );
                 let hidden_key = format!(
-                    "hidden/{}/{}/bundle.tar.gz",
-                    pkg.manifest.id, pkg.manifest.version
+                    "hidden/{}/{}/{}/bundle.tar.gz",
+                    pkg.manifest.id, pkg.manifest.language, pkg.manifest.version
                 );
 
                 storage
@@ -93,7 +85,11 @@ pub async fn sync_problems_dir(
                 synced += 1;
             }
             Err(err) => {
-                warn!(dir = %dir.display(), error = %err, "skipping invalid problem directory");
+                warn!(
+                    dir = %variant_dir.display(),
+                    error = %err,
+                    "skipping invalid problem directory"
+                );
             }
         }
     }
@@ -101,12 +97,43 @@ pub async fn sync_problems_dir(
     Ok(synced)
 }
 
-/// Packages a single problem directory into separated candidate and hidden `.tar.gz` archives.
-pub fn package_problem_dir(dir: &Path) -> Result<PackagedProblem> {
+/// Discovers `(variant_dir, optional_shared_problem_root)` pairs inside `problems_root`.
+/// Supports multi-language layout (`problems/<slug>/languages/<lang>/cobalt.problem.toml`)
+/// as well as single-language layout (`problems/<slug>/cobalt.problem.toml`).
+pub fn discover_problem_variants(problems_root: &Path) -> Result<Vec<(PathBuf, Option<PathBuf>)>> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(problems_root)?
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+
+    let mut variants = Vec::new();
+    for dir in entries {
+        let languages_dir = dir.join("languages");
+        if languages_dir.is_dir() {
+            let mut lang_dirs: Vec<PathBuf> = std::fs::read_dir(&languages_dir)?
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| p.is_dir() && p.join("cobalt.problem.toml").exists())
+                .collect();
+            lang_dirs.sort();
+            for lang_dir in lang_dirs {
+                variants.push((lang_dir, Some(dir.clone())));
+            }
+        } else if dir.join("cobalt.problem.toml").exists() {
+            variants.push((dir, None));
+        }
+    }
+    Ok(variants)
+}
+
+/// Packages a language variant directory, inheriting shared `PROBLEM.md` and
+/// `defense_hints.md` from `shared_root` when not overridden locally.
+pub fn package_language_variant(dir: &Path, shared_root: Option<&Path>) -> Result<PackagedProblem> {
     let manifest_raw = std::fs::read_to_string(dir.join("cobalt.problem.toml"))
         .context("missing cobalt.problem.toml")?;
-    let manifest: ProblemManifest =
+    let mut manifest: ProblemManifest =
         toml::from_str(&manifest_raw).context("failed parsing cobalt.problem.toml")?;
+    manifest.language = manifest.language.trim().to_ascii_lowercase();
 
     let base_commit_sha = read_git_head(dir).unwrap_or_else(|| "base-snapshot-v1".to_string());
     let runtime_image = default_runtime_image(&manifest.language).to_string();
@@ -126,10 +153,18 @@ pub fn package_problem_dir(dir: &Path) -> Result<PackagedProblem> {
         .cloned()
         .collect();
 
-    let candidate_tar_gz = build_tar_gz(dir, &candidate_files)?;
+    let mut candidate_entries = read_entries(dir, &candidate_files)?;
+    let mut hidden_entries = read_entries(dir, &hidden_files)?;
+
+    if let Some(root) = shared_root {
+        inject_shared_file(root, "PROBLEM.md", &mut candidate_entries)?;
+        inject_shared_file(root, "defense_hints.md", &mut hidden_entries)?;
+    }
+
+    let candidate_tar_gz = build_tar_gz_entries(&candidate_entries)?;
     let candidate_sha256 = sha256_hex(&candidate_tar_gz);
 
-    let hidden_tar_gz = build_tar_gz(dir, &hidden_files)?;
+    let hidden_tar_gz = build_tar_gz_entries(&hidden_entries)?;
     let hidden_sha256 = sha256_hex(&hidden_tar_gz);
 
     Ok(PackagedProblem {
@@ -203,16 +238,41 @@ fn read_git_head(dir: &Path) -> Option<String> {
     }
 }
 
-/// Builds a deterministic POSIX USTAR `.tar.gz` archive from a list of relative file paths.
-pub fn build_tar_gz(root: &Path, rel_paths: &[PathBuf]) -> Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-
+fn read_entries(root: &Path, rel_paths: &[PathBuf]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut entries = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let full = root.join(rel);
         let data =
             std::fs::read(&full).with_context(|| format!("failed reading {}", full.display()))?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        write_ustar_entry(&mut encoder, &rel_str, &data)?;
+        entries.push((rel_str, data));
+    }
+    Ok(entries)
+}
+
+fn inject_shared_file(
+    shared_root: &Path,
+    filename: &str,
+    entries: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    if entries.iter().any(|(rel, _)| rel == filename) {
+        return Ok(());
+    }
+    let shared_path = shared_root.join(filename);
+    if shared_path.is_file() {
+        let data = std::fs::read(&shared_path)
+            .with_context(|| format!("failed reading shared {}", shared_path.display()))?;
+        entries.push((filename.to_string(), data));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(())
+}
+
+fn build_tar_gz_entries(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+
+    for (rel_str, data) in entries {
+        write_ustar_entry(&mut encoder, rel_str, data)?;
     }
 
     // Two 512-byte zero blocks mark end-of-archive in POSIX tar.
@@ -301,8 +361,7 @@ async fn upsert_problem_in_db(
          VALUES ($1, $2, $3, $4, $5, 'medium', true)
          ON CONFLICT (slug) DO UPDATE
            SET title = EXCLUDED.title,
-               archetype = EXCLUDED.archetype,
-               primary_language = EXCLUDED.primary_language
+               archetype = EXCLUDED.archetype
          RETURNING id",
     )
     .bind(Uuid::new_v4())
@@ -320,12 +379,12 @@ async fn upsert_problem_in_db(
 
     sqlx::query(
         "INSERT INTO problem_versions (
-            id, problem_id, version, base_commit_sha, time_limit_minutes,
+            id, problem_id, language, version, base_commit_sha, time_limit_minutes,
             runtime_image, config, candidate_bundle_key, candidate_bundle_sha256,
             hidden_bundle_key, hidden_bundle_sha256
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-         ON CONFLICT (problem_id, version) DO UPDATE
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (problem_id, language, version) DO UPDATE
            SET base_commit_sha = EXCLUDED.base_commit_sha,
                time_limit_minutes = EXCLUDED.time_limit_minutes,
                runtime_image = EXCLUDED.runtime_image,
@@ -337,6 +396,7 @@ async fn upsert_problem_in_db(
     )
     .bind(Uuid::new_v4())
     .bind(problem_id)
+    .bind(&manifest.language)
     .bind(&manifest.version)
     .bind(base_commit_sha)
     .bind(manifest.time_limit_minutes as i32)
@@ -346,6 +406,20 @@ async fn upsert_problem_in_db(
     .bind(candidate_sha256)
     .bind(hidden_key)
     .bind(hidden_sha256)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE problems
+         SET supported_languages = ARRAY(
+             SELECT DISTINCT language
+             FROM problem_versions
+             WHERE problem_id = $1
+             ORDER BY language
+         )
+         WHERE id = $1",
+    )
+    .bind(problem_id)
     .execute(&mut *tx)
     .await?;
 
@@ -390,10 +464,91 @@ public_test_command = ["pytest", "tests/public"]
         .unwrap();
         std::fs::write(dir.path().join("rubric.toml"), "correctness = 0.5\n").unwrap();
 
-        let pkg = package_problem_dir(dir.path()).unwrap();
+        let pkg = package_language_variant(dir.path(), None).unwrap();
         assert_eq!(pkg.runtime_image, "cobalt-python:3.12");
         assert!(!pkg.candidate_tar_gz.is_empty());
         assert!(!pkg.hidden_tar_gz.is_empty());
         assert_ne!(pkg.candidate_sha256, pkg.hidden_sha256);
+    }
+
+    #[test]
+    fn packages_multi_language_variants_with_shared_brief() {
+        let root = tempfile::tempdir().unwrap();
+        let slug_dir = root.path().join("idempotent-worker");
+        std::fs::create_dir_all(slug_dir.join("languages/python/src")).unwrap();
+        std::fs::create_dir_all(slug_dir.join("languages/rust/src")).unwrap();
+        std::fs::write(
+            slug_dir.join("PROBLEM.md"),
+            "# Shared Brief\nSolve retries.",
+        )
+        .unwrap();
+        std::fs::write(slug_dir.join("defense_hints.md"), "# Shared Defense Hints").unwrap();
+
+        std::fs::write(
+            slug_dir.join("languages/python/cobalt.problem.toml"),
+            r#"
+id = "idempotent-worker"
+version = "0.1.0"
+title = "Idempotent Worker"
+archetype = "idempotency"
+language = "python"
+time_limit_minutes = 45
+public_test_command = ["python3", "-m", "unittest"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            slug_dir.join("languages/python/src/worker.py"),
+            "def handle(): pass\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            slug_dir.join("languages/rust/cobalt.problem.toml"),
+            r#"
+id = "idempotent-worker"
+version = "0.1.0"
+title = "Idempotent Worker"
+archetype = "idempotency"
+language = "rust"
+time_limit_minutes = 45
+public_test_command = ["cargo", "test"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            slug_dir.join("languages/rust/src/lib.rs"),
+            "pub fn handle() {}\n",
+        )
+        .unwrap();
+
+        let variants = discover_problem_variants(root.path()).unwrap();
+        assert_eq!(variants.len(), 2);
+
+        let pkgs: Vec<PackagedProblem> = variants
+            .iter()
+            .map(|(dir, shared)| package_language_variant(dir, shared.as_deref()).unwrap())
+            .collect();
+        let langs: Vec<&str> = pkgs.iter().map(|p| p.manifest.language.as_str()).collect();
+        assert_eq!(langs, vec!["python", "rust"]);
+        for pkg in pkgs {
+            assert!(!pkg.candidate_tar_gz.is_empty());
+            assert!(!pkg.hidden_tar_gz.is_empty());
+        }
+    }
+
+    #[test]
+    fn packages_all_repo_problems_cleanly() {
+        let problems_root = Path::new("../../problems");
+        let variants = discover_problem_variants(problems_root).unwrap();
+        assert!(
+            !variants.is_empty(),
+            "expected at least one problem variant"
+        );
+        for (variant_dir, shared_root) in variants {
+            let pkg = package_language_variant(&variant_dir, shared_root.as_deref())
+                .unwrap_or_else(|e| panic!("failed packaging {}: {e:#}", variant_dir.display()));
+            assert!(!pkg.candidate_tar_gz.is_empty());
+        }
     }
 }

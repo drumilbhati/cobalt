@@ -1,6 +1,7 @@
 //! Dark-themed Problem Catalog screen listing multi-language repo-scale
 //! problems from the Control Plane and hydrating MinIO bundles on launch.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ pub struct CatalogView {
     catalog_handler: Arc<dyn CatalogHandler>,
     session: Option<AuthSession>,
     problems: Vec<ProblemSummary>,
+    selected_languages: HashMap<String, String>,
     loading: bool,
     starting_slug: Option<String>,
     error_message: Option<String>,
@@ -43,6 +45,7 @@ impl CatalogView {
             catalog_handler,
             session: initial_session.clone(),
             problems: Vec::new(),
+            selected_languages: HashMap::new(),
             loading: false,
             starting_slug: None,
             error_message: None,
@@ -99,6 +102,7 @@ impl CatalogView {
     fn handle_start_problem(
         &mut self,
         problem: ProblemSummary,
+        language: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -117,7 +121,7 @@ impl CatalogView {
         self._task = Some(cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { handler.start_problem(&token, problem) })
+                .spawn(async move { handler.start_problem(&token, problem, language) })
                 .await;
 
             let _ = this.update_in(window, |this, window, cx| {
@@ -213,6 +217,31 @@ impl CatalogView {
             )
     }
 
+    fn selected_language_for(&self, problem: &ProblemSummary) -> String {
+        if let Some(selected) = self.selected_languages.get(&problem.slug) {
+            if problem.available_languages.is_empty()
+                || problem
+                    .available_languages
+                    .iter()
+                    .any(|opt| opt.language == *selected)
+            {
+                return selected.clone();
+            }
+        }
+        if problem
+            .available_languages
+            .iter()
+            .any(|opt| opt.language == problem.primary_language)
+        {
+            return problem.primary_language.clone();
+        }
+        problem
+            .available_languages
+            .first()
+            .map(|opt| opt.language.clone())
+            .unwrap_or_else(|| problem.primary_language.clone())
+    }
+
     fn render_problem_card(
         &self,
         problem: &ProblemSummary,
@@ -226,7 +255,33 @@ impl CatalogView {
         };
         let is_starting = self.starting_slug.as_deref() == Some(problem.slug.as_str());
         let busy = self.starting_slug.is_some();
+        let selected_language = self.selected_language_for(problem);
+        let active_variant = problem
+            .available_languages
+            .iter()
+            .find(|opt| opt.language == selected_language);
+        let display_version = active_variant
+            .map(|v| v.latest_version.as_str())
+            .unwrap_or(problem.latest_version.as_str());
+        let display_time_limit = active_variant
+            .map(|v| v.time_limit_minutes)
+            .unwrap_or(problem.time_limit_minutes);
+        let display_runtime = active_variant
+            .map(|v| v.runtime_image.as_str())
+            .unwrap_or(problem.runtime_image.as_str());
+
+        let language_pills: Vec<_> = if problem.available_languages.is_empty() {
+            vec![selected_language.clone()]
+        } else {
+            problem
+                .available_languages
+                .iter()
+                .map(|opt| opt.language.clone())
+                .collect()
+        };
+
         let problem_clone = problem.clone();
+        let start_language = selected_language.clone();
         let btn_id = format!("start-{}", problem.slug);
 
         div()
@@ -235,6 +290,7 @@ impl CatalogView {
             .p_5()
             .justify_between()
             .items_center()
+            .gap_4()
             .rounded_lg()
             .bg(cx.theme().secondary)
             .border_1()
@@ -254,20 +310,47 @@ impl CatalogView {
                                     .font_semibold()
                                     .child(problem.title.clone()),
                             )
-                            .child(badge(&problem.primary_language, cx))
                             .child(badge(archetype_label, cx))
                             .child(badge(&problem.difficulty, cx)),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Language:"),
+                            )
+                            .children(language_pills.into_iter().map(|lang| {
+                                let is_selected = lang == selected_language;
+                                let pill_id = format!("lang-{}-{}", problem.slug, lang);
+                                let prob_slug = problem.slug.clone();
+                                let lang_value = lang.clone();
+                                Button::new(SharedString::from(pill_id))
+                                    .label(lang)
+                                    .when(is_selected, |b| b.primary())
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_languages
+                                            .insert(prob_slug.clone(), lang_value.clone());
+                                        cx.notify();
+                                    }))
+                            })),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(format!(
-                                "{} • v{} • {} min • sandbox {}",
+                                "{} • {} • v{} • {} min • sandbox {}",
                                 problem.slug,
-                                problem.latest_version,
-                                problem.time_limit_minutes,
-                                problem.runtime_image
+                                selected_language,
+                                display_version,
+                                display_time_limit,
+                                display_runtime
                             )),
                     ),
             )
@@ -281,7 +364,12 @@ impl CatalogView {
                         "Start Problem"
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_start_problem(problem_clone.clone(), window, cx);
+                        this.handle_start_problem(
+                            problem_clone.clone(),
+                            start_language.clone(),
+                            window,
+                            cx,
+                        );
                     })),
             )
     }

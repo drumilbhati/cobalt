@@ -132,6 +132,15 @@ pub struct ProblemManifest {
     pub public_test_command: Vec<String>,
 }
 
+/// A language implementation available for a given problem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemLanguageOption {
+    pub language: String,
+    pub latest_version: String,
+    pub time_limit_minutes: u32,
+    pub runtime_image: String,
+}
+
 /// Public catalog listing entry returned by `GET /v1/problems`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProblemSummary {
@@ -140,16 +149,18 @@ pub struct ProblemSummary {
     pub title: String,
     pub archetype: ProblemArchetype,
     pub primary_language: String,
+    pub available_languages: Vec<ProblemLanguageOption>,
     pub difficulty: String,
     pub latest_version: String,
     pub time_limit_minutes: u32,
     pub runtime_image: String,
 }
 
-/// Request sent to `POST /v1/sessions` to start a problem session.
+/// Request sent to `POST /v1/sessions` to start a problem session in a specific language.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub problem_id: Uuid,
+    pub language: String,
 }
 
 /// Active assessment session returned by `POST /v1/sessions`.
@@ -160,6 +171,7 @@ pub struct AssessmentSession {
     pub problem_version_id: Uuid,
     pub problem_slug: String,
     pub problem_title: String,
+    pub language: String,
     pub state: SessionState,
     pub mode: SessionMode,
     pub time_limit_minutes: u32,

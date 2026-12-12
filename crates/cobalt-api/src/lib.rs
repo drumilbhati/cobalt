@@ -56,13 +56,17 @@ impl ControlPlaneClient {
         &self,
         access_token: &str,
         problem_id: Uuid,
+        language: &str,
     ) -> Result<AssessmentSession> {
         let url = format!("{}/v1/sessions", self.base_url);
         let resp = self
             .http
             .post(&url)
             .bearer_auth(access_token)
-            .json(&CreateSessionRequest { problem_id })
+            .json(&CreateSessionRequest {
+                problem_id,
+                language: language.to_string(),
+            })
             .send()
             .await
             .with_context(|| format!("failed contacting {url}"))?;

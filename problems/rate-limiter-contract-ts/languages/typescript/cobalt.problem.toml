@@ -1,0 +1,7 @@
+id = "rate-limiter-contract-ts"
+version = "0.1.0"
+title = "Multi-Tenant Rate Limiter Contract Extension"
+archetype = "contract_extension"
+language = "typescript"
+time_limit_minutes = 45
+public_test_command = ["node", "--test", "tests/public/limiter.public.test.ts"]

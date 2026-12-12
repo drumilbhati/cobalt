@@ -10,8 +10,8 @@ use chrono::{Duration, Utc};
 use cobalt_protocol::{
     AssessmentSession, AuthResponse, AuthSession, AuthenticatedUser, B2bInviteRedeemRequest,
     CreateSessionRequest, LogoutRequest, OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig,
-    ProblemArchetype, ProblemSummary, RefreshTokenRequest, SessionBundleResponse, SessionMode,
-    SessionState,
+    ProblemArchetype, ProblemLanguageOption, ProblemSummary, RefreshTokenRequest,
+    SessionBundleResponse, SessionMode, SessionState,
 };
 use serde_json::json;
 use sqlx::{PgPool, Row};
@@ -472,35 +472,59 @@ async fn list_problems(
     let _claims = authenticate(&state, &headers)?;
 
     let rows = sqlx::query(
-        "SELECT DISTINCT ON (p.id)
+        "SELECT DISTINCT ON (p.id, pv.language)
                 p.id, p.slug, p.title, p.archetype, p.primary_language, p.difficulty,
-                pv.version, pv.time_limit_minutes, pv.runtime_image
+                pv.language AS variant_language, pv.version, pv.time_limit_minutes, pv.runtime_image
          FROM problems p
          JOIN problem_versions pv ON pv.problem_id = p.id
          WHERE p.published = true
-         ORDER BY p.id, pv.created_at DESC",
+         ORDER BY p.id, pv.language, pv.created_at DESC",
     )
     .fetch_all(&state.pool)
     .await
     .map_err(ApiError::internal)?;
 
-    let mut out = Vec::with_capacity(rows.len());
+    let mut by_id: std::collections::BTreeMap<Uuid, ProblemSummary> =
+        std::collections::BTreeMap::new();
     for row in rows {
-        let archetype_str: String = row.get("archetype");
-        let archetype = parse_archetype(&archetype_str);
-        let time_limit: i32 = row.get("time_limit_minutes");
-        out.push(ProblemSummary {
-            id: row.get("id"),
-            slug: row.get("slug"),
-            title: row.get("title"),
-            archetype,
-            primary_language: row.get("primary_language"),
-            difficulty: row.get("difficulty"),
-            latest_version: row.get("version"),
-            time_limit_minutes: time_limit.max(1) as u32,
-            runtime_image: row.get("runtime_image"),
+        let problem_id: Uuid = row.get("id");
+        let variant_language: String = row.get("variant_language");
+        let version: String = row.get("version");
+        let time_limit = (row.get::<i32, _>("time_limit_minutes")).max(1) as u32;
+        let runtime_image: String = row.get("runtime_image");
+
+        let option = ProblemLanguageOption {
+            language: variant_language.clone(),
+            latest_version: version.clone(),
+            time_limit_minutes: time_limit,
+            runtime_image: runtime_image.clone(),
+        };
+
+        let entry = by_id.entry(problem_id).or_insert_with(|| {
+            let archetype_str: String = row.get("archetype");
+            ProblemSummary {
+                id: problem_id,
+                slug: row.get("slug"),
+                title: row.get("title"),
+                archetype: parse_archetype(&archetype_str),
+                primary_language: row.get("primary_language"),
+                difficulty: row.get("difficulty"),
+                latest_version: version.clone(),
+                time_limit_minutes: time_limit,
+                runtime_image: runtime_image.clone(),
+                available_languages: Vec::new(),
+            }
         });
+        if variant_language == entry.primary_language {
+            entry.latest_version = version;
+            entry.time_limit_minutes = time_limit;
+            entry.runtime_image = runtime_image;
+        }
+        entry.available_languages.push(option);
     }
+
+    let mut out: Vec<ProblemSummary> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.slug.cmp(&b.slug));
     Ok(Json(out))
 }
 
@@ -510,28 +534,51 @@ async fn create_session(
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<Json<AssessmentSession>, ApiError> {
     let claims = authenticate(&state, &headers)?;
+    let requested_language = req.language.trim().to_ascii_lowercase();
 
-    let row = sqlx::query(
-        "SELECT p.id AS problem_id, p.slug, p.title, pv.id AS version_id, pv.time_limit_minutes
-         FROM problems p
-         JOIN problem_versions pv ON pv.problem_id = p.id
-         WHERE p.id = $1 AND p.published = true
-         ORDER BY pv.created_at DESC
-         LIMIT 1",
-    )
-    .bind(req.problem_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(ApiError::internal)?;
+    let row = if requested_language.is_empty() {
+        sqlx::query(
+            "SELECT p.id AS problem_id, p.slug, p.title, pv.id AS version_id,
+                    pv.language, pv.time_limit_minutes
+             FROM problems p
+             JOIN problem_versions pv ON pv.problem_id = p.id
+             WHERE p.id = $1 AND p.published = true
+             ORDER BY (pv.language = p.primary_language) DESC, pv.created_at DESC
+             LIMIT 1",
+        )
+        .bind(req.problem_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+    } else {
+        sqlx::query(
+            "SELECT p.id AS problem_id, p.slug, p.title, pv.id AS version_id,
+                    pv.language, pv.time_limit_minutes
+             FROM problems p
+             JOIN problem_versions pv ON pv.problem_id = p.id
+             WHERE p.id = $1 AND p.published = true AND pv.language = $2
+             ORDER BY pv.created_at DESC
+             LIMIT 1",
+        )
+        .bind(req.problem_id)
+        .bind(&requested_language)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?
+    };
 
     let Some(problem) = row else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "Problem not found"));
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Problem or requested language variant not found",
+        ));
     };
 
     let session_id = Uuid::new_v4();
     let problem_version_id: Uuid = problem.get("version_id");
     let problem_slug: String = problem.get("slug");
     let problem_title: String = problem.get("title");
+    let language: String = problem.get("language");
     let time_limit: i32 = problem.get("time_limit_minutes");
     let expires_at = Utc::now() + Duration::minutes(i64::from(time_limit));
 
@@ -544,12 +591,13 @@ async fn create_session(
     let hmac_key_hex = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
     sqlx::query(
-        "INSERT INTO sessions (id, user_id, problem_version_id, mode, state, provenance_hmac_key_hex, expires_at)
-         VALUES ($1, $2, $3, $4, 'active', $5, $6)",
+        "INSERT INTO sessions (id, user_id, problem_version_id, language, mode, state, provenance_hmac_key_hex, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)",
     )
     .bind(session_id)
     .bind(claims.sub)
     .bind(problem_version_id)
+    .bind(&language)
     .bind(mode_str)
     .bind(&hmac_key_hex)
     .bind(expires_at)
@@ -563,6 +611,7 @@ async fn create_session(
         problem_version_id,
         problem_slug,
         problem_title,
+        language,
         state: SessionState::Active,
         mode: claims.mode,
         time_limit_minutes: time_limit.max(1) as u32,

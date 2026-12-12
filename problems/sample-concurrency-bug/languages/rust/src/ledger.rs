@@ -16,6 +16,10 @@ impl Ledger {
         Self { accounts }
     }
 
+    pub fn balance(&self, account_id: u64) -> Option<i64> {
+        self.accounts.get(&account_id).map(|m| *m.lock().unwrap())
+    }
+
     /// BUG: Acquires locks in caller-specified `(from, to)` order, causing a
     /// classic AB-BA deadlock under concurrent opposite-direction transfers.
     pub fn transfer(&self, from: u64, to: u64, amount: i64) -> Result<(), &'static str> {
@@ -26,6 +30,7 @@ impl Ledger {
         let to_lock = self.accounts.get(&to).ok_or("unknown destination account")?;
 
         let mut src = from_lock.lock().unwrap();
+        std::thread::yield_now();
         let mut dst = to_lock.lock().unwrap();
 
         if *src < amount {

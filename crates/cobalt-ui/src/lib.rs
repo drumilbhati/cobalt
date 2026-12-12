@@ -38,6 +38,7 @@ pub trait CatalogHandler: Send + Sync + 'static {
         &self,
         access_token: &str,
         problem: ProblemSummary,
+        language: String,
     ) -> Result<WorkspaceViewModel, String>;
 }
 
@@ -45,6 +46,7 @@ pub trait CatalogHandler: Send + Sync + 'static {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceViewModel {
     pub problem_title: String,
+    pub language: String,
     pub time_remaining_label: String,
     pub brief_markdown: String,
     pub files: Vec<String>,
