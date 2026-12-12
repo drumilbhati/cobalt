@@ -23,6 +23,91 @@ pub enum SessionMode {
     B2bAssessment,
 }
 
+/// Supported OAuth 2.0 identity providers for B2C sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthProvider {
+    GitHub,
+    Google,
+}
+
+impl OAuthProvider {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::Google => "Google",
+        }
+    }
+}
+
+/// Authenticated candidate or reviewer identity returned by the Control Plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthenticatedUser {
+    pub id: Uuid,
+    pub email: String,
+    pub display_name: String,
+    pub provider: Option<OAuthProvider>,
+}
+
+/// Platform authentication session stored locally in the desktop token store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub user: AuthenticatedUser,
+    pub mode: SessionMode,
+    pub invite_id: Option<String>,
+}
+
+impl AuthSession {
+    pub fn is_expired(&self) -> bool {
+        Utc::now() >= self.expires_at
+    }
+}
+
+/// Request sent by the desktop client to exchange an OAuth PKCE authorization code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthExchangeRequest {
+    pub provider: OAuthProvider,
+    pub code: String,
+    pub pkce_verifier: String,
+    pub redirect_uri: String,
+}
+
+/// Request sent by a B2B candidate redeeming a single-use employer invite code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct B2bInviteRedeemRequest {
+    pub invite_code: String,
+    pub candidate_name: Option<String>,
+    pub candidate_email: Option<String>,
+}
+
+/// Control Plane authentication response wrapper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub session: AuthSession,
+}
+
+/// Public OAuth client IDs advertised by the Control Plane for desktop PKCE sign-in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthProvidersConfig {
+    pub github_client_id: Option<String>,
+    pub google_client_id: Option<String>,
+}
+
+/// Request sent to rotate an access + refresh token pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshTokenRequest {
+    pub refresh_token: String,
+}
+
+/// Request sent on sign-out to revoke an active refresh token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutRequest {
+    pub refresh_token: String,
+}
+
 /// Lifecycle state of an assessment session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,10 +230,39 @@ impl ScoreBreakdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     #[test]
     fn score_breakdown_weights_match_rubric() {
         let score = ScoreBreakdown::compute(100.0, 80.0, 60.0);
         assert!((score.total - 85.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn auth_session_serializes_and_checks_expiration() {
+        let active = AuthSession {
+            access_token: "tok_live".into(),
+            refresh_token: Some("ref_live".into()),
+            expires_at: Utc::now() + Duration::hours(1),
+            user: AuthenticatedUser {
+                id: Uuid::new_v4(),
+                email: "dev@example.com".into(),
+                display_name: "Dev Engineer".into(),
+                provider: Some(OAuthProvider::GitHub),
+            },
+            mode: SessionMode::B2cPractice,
+            invite_id: None,
+        };
+        assert!(!active.is_expired());
+
+        let json = serde_json::to_string(&active).unwrap();
+        let decoded: AuthSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, active);
+
+        let expired = AuthSession {
+            expires_at: Utc::now() - Duration::seconds(10),
+            ..active
+        };
+        assert!(expired.is_expired());
     }
 }

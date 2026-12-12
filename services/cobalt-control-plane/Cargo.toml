@@ -1,0 +1,24 @@
+[package]
+name = "cobalt-control-plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8"
+chrono.workspace = true
+cobalt-protocol = { path = "../../crates/cobalt-protocol" }
+dotenvy = "0.15"
+hex.workspace = true
+jsonwebtoken = "9"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "migrate"] }
+tokio.workspace = true
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

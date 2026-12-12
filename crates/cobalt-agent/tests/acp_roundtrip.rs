@@ -29,12 +29,12 @@ async fn acp_transport_round_trips_with_mock_agent() {
         }
     }
 
-    assert!(events.iter().any(
-        |e| matches!(e, AgentEvent::FileRead { path } if path == Path::new("src/ledger.rs"))
-    ));
-    assert!(events.iter().any(
-        |e| matches!(e, AgentEvent::ToolCallStarted { name, .. } if name == "apply_patch")
-    ));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::FileRead { path } if path == Path::new("src/ledger.rs"))));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolCallStarted { name, .. } if name == "apply_patch")));
     assert!(events
         .iter()
         .any(|e| matches!(e, AgentEvent::DiffProposal { .. })));

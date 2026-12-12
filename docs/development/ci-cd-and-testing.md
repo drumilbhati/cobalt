@@ -6,6 +6,7 @@ Cobalt targets **macOS, Windows (native + WSL 2), and Linux** from a single Rust
 
 ## 1. Local Development Workflow
 
+- **Toolchain (`rustup`):** Use a `rustup`-managed toolchain (configured via `rust-toolchain.toml`). On macOS, if Homebrew `rust` is installed, either run `brew uninstall rust` or place `$HOME/.cargo/bin` before `/opt/homebrew/bin` in `PATH` so `cargo` does not invoke Homebrew's `rustc`. Verify with `rustc --version` and ensure it matches `rustup show active-toolchain`.
 - **Primary Development Machine:** macOS (Apple Silicon) for rapid iteration on GPUI, `gpui-kit`, ACP/PTY adapters, and Control Plane API integration.
 - **Pre-Release Manual QA:** Local ARM64 Linux and Windows 11 ARM64 VMs are used prior to releases to verify:
   - Native GPU rendering backends (Metal on macOS, DirectX 11 on Windows, `wgpu` on Linux).

@@ -203,4 +203,3 @@ fn parse_acp_line(line: &str) -> Option<AgentEvent> {
         }
     }
 }
-

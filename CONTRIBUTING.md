@@ -2,6 +2,12 @@
 
 Thank you for contributing to **Cobalt**. This guide covers repository conventions, cross-OS expectations, and documentation practices.
 
+## Prerequisites
+
+- **Rust Toolchain (`rustup`):** Cobalt pins its toolchain in [`rust-toolchain.toml`](rust-toolchain.toml) (`stable`). Always use a `rustup`-managed toolchain rather than a system package-manager Rust install.
+  - On macOS, if Homebrew's `rust` formula is installed, `/opt/homebrew/bin` may appear before `$HOME/.cargo/bin` in `PATH`, causing Cargo to invoke Homebrew's `rustc` instead of `rustup`'s. Either run `brew uninstall rust` or prepend `export PATH="$HOME/.cargo/bin:$PATH"` in your shell profile.
+  - Verify your setup with `rustc --version` and confirm it matches `rustup show active-toolchain`.
+
 ## Guiding Principles
 
 1. **Zero Credential Interception:** Never write code that reads, proxies, logs, or transmits third-party LLM provider OAuth tokens or API keys (`claude-code`, `codex`, `agy-acp`, etc.). See [Security & Compliance](docs/security/security-and-compliance.md).

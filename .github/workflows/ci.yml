@@ -39,10 +39,12 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy on headless core crates
+      - name: Run Clippy on headless core & backend crates
         run: >
           cargo clippy
           -p cobalt-protocol
+          -p cobalt-auth
+          -p cobalt-control-plane
           -p cobalt-workspace
           -p cobalt-agent
           -p cobalt-provenance
@@ -52,6 +54,8 @@ jobs:
         run: >
           cargo test
           -p cobalt-protocol
+          -p cobalt-auth
+          -p cobalt-control-plane
           -p cobalt-workspace
           -p cobalt-agent
           -p cobalt-provenance

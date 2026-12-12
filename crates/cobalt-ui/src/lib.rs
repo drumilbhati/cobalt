@@ -3,11 +3,31 @@
 //! All direct `gpui-kit` / `gpui` imports live strictly inside this crate so
 //! pre-1.0 upstream API churn never leaks into feature or domain crates.
 
-use gpui_kit::component::{
-    button::{Button, ButtonVariants},
-    label::Label,
-};
+mod auth_view;
+mod workspace_view;
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cobalt_protocol::{AuthSession, OAuthProvider};
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
+
+use auth_view::AuthView;
+use workspace_view::WorkspaceView;
+
+/// Callback bridge injected by `cobalt-app` so `cobalt-ui` never depends
+/// directly on `cobalt-auth` or networking crates.
+pub trait AuthHandler: Send + Sync + 'static {
+    fn backend_label(&self) -> String;
+    fn sign_in_oauth(&self, provider: OAuthProvider) -> Result<AuthSession, String>;
+    fn redeem_invite(
+        &self,
+        code: String,
+        candidate_name: Option<String>,
+    ) -> Result<AuthSession, String>;
+    fn sign_out(&self) -> Result<(), String>;
+}
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
 #[derive(Debug, Clone)]
@@ -23,143 +43,103 @@ pub struct WorkspaceViewModel {
     pub provenance_summary: String,
 }
 
-/// Root GPUI view for the Cobalt IDE & assessment shell.
-pub struct CobaltShellView {
-    model: WorkspaceViewModel,
-    status_message: String,
+/// Root screen router switching cleanly between `AuthView` and `WorkspaceView`.
+pub struct CobaltAppView {
+    session: Option<AuthSession>,
+    auth_handler: Arc<dyn AuthHandler>,
+    auth_view: Entity<AuthView>,
+    workspace_view: Entity<WorkspaceView>,
 }
 
-impl CobaltShellView {
-    pub fn new(model: WorkspaceViewModel) -> Self {
+impl CobaltAppView {
+    pub fn new(
+        initial_session: Option<AuthSession>,
+        model: WorkspaceViewModel,
+        auth_handler: Arc<dyn AuthHandler>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app_handle_login = cx.entity().downgrade();
+        let on_authenticated = Rc::new(move |session: AuthSession, cx: &mut App| {
+            let _ = app_handle_login.update(cx, |this, cx| {
+                this.session = Some(session.clone());
+                this.workspace_view.update(cx, |ws, cx| {
+                    ws.set_session(Some(session), cx);
+                });
+                cx.notify();
+            });
+        });
+
+        let app_handle_logout = cx.entity().downgrade();
+        let logout_handler = auth_handler.clone();
+        let on_sign_out = Rc::new(move |cx: &mut App| {
+            let handler = logout_handler.clone();
+            let app_handle = app_handle_logout.clone();
+            cx.spawn(async move |cx| {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { handler.sign_out() })
+                    .await;
+                let _ = app_handle.update(cx, |this, cx| {
+                    this.session = None;
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+
+        let auth_view =
+            cx.new(|cx| AuthView::new(auth_handler.clone(), on_authenticated, window, cx));
+        let workspace_view = cx
+            .new(|cx| WorkspaceView::new(model, initial_session.clone(), on_sign_out, window, cx));
+
         Self {
-            model,
-            status_message: "Ready — ACP agent standby".to_string(),
+            session: initial_session,
+            auth_handler,
+            auth_view,
+            workspace_view,
         }
     }
+}
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .h_flex()
-            .w_full()
-            .px_4()
-            .py_2()
-            .justify_between()
-            .items_center()
-            .border_b_1()
-            .child(
-                div()
-                    .h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(Label::new(format!("Cobalt — {}", self.model.problem_title)))
-                    .child(Label::new(format!(
-                        "Time Remaining: {}",
-                        self.model.time_remaining_label
-                    ))),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("run-public-tests")
-                            .label("Run Public Tests")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message =
-                                    "Running local public tests (convenience only)...".into();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("submit-grading")
-                            .primary()
-                            .label("Submit for Grading")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.status_message =
-                                    "Generating .patch & signing provenance log for submission..."
-                                        .into();
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
-    fn render_pane(title: &str, body: String) -> impl IntoElement {
-        div()
-            .v_flex()
-            .flex_1()
-            .p_3()
-            .gap_2()
-            .border_1()
-            .child(Label::new(title.to_string()))
-            .child(div().text_sm().child(body))
+impl Render for CobaltAppView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let _ = &self.auth_handler;
+        if self.session.is_some() {
+            self.workspace_view.clone().into_any_element()
+        } else {
+            self.auth_view.clone().into_any_element()
+        }
     }
 }
 
-impl Render for CobaltShellView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let diff_text = if self.model.unified_diff.trim().is_empty() {
-            "No local changes relative to base commit yet.".to_string()
-        } else {
-            self.model.unified_diff.clone()
-        };
-
-        let agent_text = if self.model.agent_transcript.is_empty() {
-            "No ACP turns yet. Send a prompt to your local agent.".to_string()
-        } else {
-            self.model.agent_transcript.join("\n")
-        };
-
-        div()
-            .v_flex()
-            .size_full()
-            .child(self.render_header(cx))
-            .child(
-                div()
-                    .h_flex()
-                    .flex_1()
-                    .gap_2()
-                    .p_2()
-                    .child(Self::render_pane(
-                        "Problem Brief",
-                        self.model.brief_markdown.clone(),
-                    ))
-                    .child(Self::render_pane(
-                        &format!("Editor — {}", self.model.active_file),
-                        self.model.active_file_content.clone(),
-                    ))
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .gap_2()
-                            .child(Self::render_pane("Local Agent (ACP)", agent_text))
-                            .child(Self::render_pane("Split Diff vs. Base Commit", diff_text)),
-                    ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .w_full()
-                    .px_4()
-                    .py_1()
-                    .justify_between()
-                    .border_t_1()
-                    .child(Label::new(self.status_message.clone()))
-                    .child(Label::new(self.model.provenance_summary.clone())),
-            )
-    }
-}
-
-/// Boots the native GPUI application window hosting the Cobalt shell.
-pub fn run_desktop_app(initial_model: WorkspaceViewModel) {
+/// Boots the native GPUI application window hosting the Cobalt auth & workspace router.
+pub fn run_desktop_app(
+    initial_session: Option<AuthSession>,
+    initial_model: WorkspaceViewModel,
+    auth_handler: Arc<dyn AuthHandler>,
+) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1360.), px(860.)),
+                    cx,
+                ))),
+                ..Default::default()
+            };
+
             let model = initial_model.clone();
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| CobaltShellView::new(model))
+            let session = initial_session.clone();
+            let handler = auth_handler.clone();
+
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| CobaltAppView::new(session, model, handler, window, cx))
             })
             .detach_and_log_err(cx);
         });

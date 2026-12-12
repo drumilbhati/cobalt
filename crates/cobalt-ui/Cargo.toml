@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cobalt-protocol = { path = "../cobalt-protocol" }
 gpui-kit.workspace = true

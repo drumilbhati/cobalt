@@ -13,3 +13,8 @@
 # Local workspaces & test artifacts
 .cobalt-local/
 *.log
+
+# Environment secrets
+.env
+.env.*
+!.env.example

@@ -9,6 +9,7 @@ This directory records key architectural decisions made for **Cobalt**, includin
 | [0001](0001-rust-gpui-desktop-client.md) | Rust + GPUI + `gpui-kit` for Cross-Platform Desktop Client | Accepted |
 | [0002](0002-byo-local-agents-acp-and-pty.md) | BYO Local Agent Execution via Unified `AgentTransport` (ACP + PTY/ConPTY + WSL 2) | Accepted |
 | [0003](0003-air-gapped-microvm-grading.md) | Air-Gapped Firecracker / Kata MicroVM Grading Sandboxes | Accepted |
+| [0004](0004-platform-authentication.md) | Cobalt Platform Authentication (Self-Hosted Axum + OAuth PKCE + B2B Invites) | Accepted |
 
 ## Creating a New ADR
 
