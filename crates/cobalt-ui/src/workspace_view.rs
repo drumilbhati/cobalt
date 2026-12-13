@@ -57,6 +57,7 @@ enum LeftRailTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CenterMode {
     Code,
+    Preview,
     Diff,
 }
 
@@ -288,7 +289,11 @@ impl WorkspaceView {
     }
 
     fn open_file(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.center_mode != CenterMode::Code {
+        if is_markdown_path(rel_path) {
+            if self.active_file != rel_path || self.center_mode == CenterMode::Diff {
+                self.center_mode = CenterMode::Preview;
+            }
+        } else if self.center_mode != CenterMode::Code {
             self.center_mode = CenterMode::Code;
         }
         if self.buffers.contains_key(rel_path) {
@@ -1102,6 +1107,12 @@ impl WorkspaceView {
             .map(|b| b.editor_state.clone());
         let active_dirty = self.buffers.get(&self.active_file).is_some_and(|b| b.dirty);
         let active_lang = tree_sitter_language_for_path(&self.active_file);
+        let is_md = is_markdown_path(&active_path);
+        let effective_mode = if self.center_mode == CenterMode::Preview && !is_md {
+            CenterMode::Code
+        } else {
+            self.center_mode
+        };
 
         let gutter_style = GutterStyle::default()
             .with_gap(px(14.))
@@ -1214,11 +1225,28 @@ impl WorkspaceView {
                                         this.center_mode = CenterMode::Code;
                                         cx.notify();
                                     }));
-                                if self.center_mode == CenterMode::Code {
+                                if effective_mode == CenterMode::Code {
                                     b.custom(segmented_active)
                                 } else {
                                     b.ghost()
                                 }
+                            })
+                            .when(is_md, |bar| {
+                                bar.child({
+                                    let b = Button::new("center-mode-preview")
+                                        .xsmall()
+                                        .rounded(radius::SM)
+                                        .label("Preview")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.center_mode = CenterMode::Preview;
+                                            cx.notify();
+                                        }));
+                                    if effective_mode == CenterMode::Preview {
+                                        b.custom(segmented_active)
+                                    } else {
+                                        b.ghost()
+                                    }
+                                })
                             })
                             .child({
                                 let b = Button::new("center-mode-diff")
@@ -1239,37 +1267,39 @@ impl WorkspaceView {
                                         }
                                         cx.notify();
                                     }));
-                                if self.center_mode == CenterMode::Diff {
+                                if effective_mode == CenterMode::Diff {
                                     b.custom(segmented_active)
                                 } else {
                                     b.ghost()
                                 }
                             })
                             .child(vertical_divider(12.))
-                            .when(self.center_mode == CenterMode::Code, |bar| {
-                                bar.when_some(active_editor.clone(), |bar, ed| {
-                                    let fold_ed = ed.clone();
-                                    let unfold_ed = ed;
-                                    bar.child(
-                                        Button::new("fold-all")
-                                            .xsmall()
-                                            .ghost()
-                                            .rounded(radius::SM)
-                                            .label("Fold")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                fold_ed.update(cx, |s, cx| s.fold_all(cx));
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("unfold-all")
-                                            .xsmall()
-                                            .ghost()
-                                            .rounded(radius::SM)
-                                            .label("Unfold")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                unfold_ed.update(cx, |s, cx| s.unfold_all(cx));
-                                            })),
-                                    )
+                            .when(effective_mode != CenterMode::Diff, |bar| {
+                                bar.when(effective_mode == CenterMode::Code, |bar| {
+                                    bar.when_some(active_editor.clone(), |bar, ed| {
+                                        let fold_ed = ed.clone();
+                                        let unfold_ed = ed;
+                                        bar.child(
+                                            Button::new("fold-all")
+                                                .xsmall()
+                                                .ghost()
+                                                .rounded(radius::SM)
+                                                .label("Fold")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    fold_ed.update(cx, |s, cx| s.fold_all(cx));
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("unfold-all")
+                                                .xsmall()
+                                                .ghost()
+                                                .rounded(radius::SM)
+                                                .label("Unfold")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    unfold_ed.update(cx, |s, cx| s.unfold_all(cx));
+                                                })),
+                                        )
+                                    })
                                 })
                                 .child(
                                     Button::new("save-active-file")
@@ -1284,7 +1314,7 @@ impl WorkspaceView {
                                         })),
                                 )
                             })
-                            .when(self.center_mode == CenterMode::Diff, |bar| {
+                            .when(effective_mode == CenterMode::Diff, |bar| {
                                 bar.child(
                                     Button::new("diff-mode-toggle")
                                         .xsmall()
@@ -1326,12 +1356,17 @@ impl WorkspaceView {
                     ),
             )
             .when(
-                self.center_mode == CenterMode::Code && !active_path.is_empty(),
+                effective_mode != CenterMode::Diff && !active_path.is_empty(),
                 |col| {
                     let segments: Vec<String> = active_path
                         .split(['/', '\\'])
                         .map(ToString::to_string)
                         .collect();
+                    let lang_meta = if effective_mode == CenterMode::Preview {
+                        "markdown · preview"
+                    } else {
+                        active_lang
+                    };
                     col.child(
                         div()
                             .h_flex()
@@ -1352,7 +1387,7 @@ impl WorkspaceView {
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(type_scale::META)
                                     .text_color(colors::text_muted())
-                                    .child(active_lang),
+                                    .child(lang_meta),
                             ),
                     )
                 },
@@ -1363,7 +1398,7 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_hidden()
                     .bg(colors::bg_workspace())
-                    .child(match self.center_mode {
+                    .child(match effective_mode {
                         CenterMode::Code => match active_editor {
                             Some(editor_state) => Editor::new(&editor_state)
                                 .h(relative(1.))
@@ -1380,6 +1415,27 @@ impl WorkspaceView {
                                 .child("Select a file from the left rail to start editing.")
                                 .into_any_element(),
                         },
+                        CenterMode::Preview => {
+                            let markdown_body = active_editor
+                                .as_ref()
+                                .map(|ed| ed.read(cx).value().to_string())
+                                .unwrap_or_default();
+                            let preview_id =
+                                SharedString::from(format!("md-preview-{active_path}"));
+                            div()
+                                .size_full()
+                                .overflow_y_scrollbar()
+                                .bg(colors::bg_workspace())
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(800.))
+                                        .p(space::S5)
+                                        .text_size(type_scale::BODY)
+                                        .child(TextView::markdown(preview_id, markdown_body)),
+                                )
+                                .into_any_element()
+                        }
                         CenterMode::Diff => {
                             if self.has_diff_files {
                                 Diff::new(&self.diff_state)
@@ -1771,6 +1827,11 @@ fn compute_diff_stats(patch: &str) -> DiffStats {
     }
 }
 
+fn is_markdown_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
 fn tree_sitter_language_for_path(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
@@ -1904,11 +1965,18 @@ fn tree_nodes_to_items(node: &TreeFolderNode, prefix: &str) -> Vec<TreeItem> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_file_tree, compute_diff_stats, tab_size_for_path, tree_sitter_language_for_path,
+        build_file_tree, compute_diff_stats, is_markdown_path, tab_size_for_path,
+        tree_sitter_language_for_path,
     };
 
     #[test]
     fn maps_file_extensions_to_tree_sitter_languages_and_tab_sizes() {
+        assert!(is_markdown_path("README.md"));
+        assert!(is_markdown_path("PROBLEM.md"));
+        assert!(is_markdown_path("docs/guide.MARKDOWN"));
+        assert!(is_markdown_path("notes.mdx"));
+        assert!(!is_markdown_path("src/ledger.rs"));
+
         assert_eq!(tree_sitter_language_for_path("src/ledger.rs"), "rust");
         assert_eq!(tree_sitter_language_for_path("src/processor.py"), "python");
         assert_eq!(tree_sitter_language_for_path("src/compactor.go"), "go");
