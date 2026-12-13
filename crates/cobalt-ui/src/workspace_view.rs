@@ -28,6 +28,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::terminal_view::TerminalView;
 use crate::{LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel};
 
 type SignOutCallback = Rc<dyn Fn(&mut App)>;
@@ -42,6 +43,7 @@ enum RightPaneTab {
 struct OpenBuffer {
     editor_state: Entity<EditorState>,
     dirty: bool,
+    suppress_next_change: bool,
     last_diags: Vec<lsp_types::Diagnostic>,
     _subscription: Subscription,
 }
@@ -137,6 +139,7 @@ pub struct WorkspaceView {
     open_tabs: Vec<String>,
     active_file: String,
     diff_state: Entity<DiffState>,
+    terminal_view: Entity<TerminalView>,
     has_diff_files: bool,
     diff_mode: DiffMode,
     right_tab: RightPaneTab,
@@ -167,6 +170,7 @@ impl WorkspaceView {
     ) -> Self {
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
+        let terminal_view = cx.new(|cx| TerminalView::new(workspace_handler.clone(), cx));
 
         let mut view = Self {
             model: WorkspaceViewModel::default(),
@@ -177,6 +181,7 @@ impl WorkspaceView {
             open_tabs: Vec::new(),
             active_file: String::new(),
             diff_state,
+            terminal_view,
             has_diff_files: false,
             diff_mode: DiffMode::Unified,
             right_tab: RightPaneTab::Brief,
@@ -186,7 +191,7 @@ impl WorkspaceView {
             running_tests: false,
             last_test_run: None,
             lsp_status: LspStatusSnapshot::default(),
-            status_message: "Ready — ACP agent standby".to_string(),
+            status_message: "Ready — AI Terminal standby".to_string(),
             is_dark: true,
             _diff_task: None,
             _lsp_poll_task: None,
@@ -219,19 +224,25 @@ impl WorkspaceView {
         let initial_file = model.active_file.clone();
         let initial_content = model.active_file_content.clone();
         let initial_diff = model.unified_diff.clone();
+        let ws_id = model.workspace_id.clone();
 
         self.model = model;
         self.apply_patch_to_diff_state(&initial_diff, cx);
 
+        self.terminal_view.update(cx, |term, cx| {
+            term.set_workspace(ws_id, cx);
+        });
+
         if !initial_file.is_empty() {
             self.activate_buffer_with_content(initial_file, initial_content, window, cx);
-            self.start_lsp_poll_loop(cx);
+            self.start_lsp_poll_loop(window, cx);
         } else {
             self.active_file.clear();
             self.lsp_status = LspStatusSnapshot::default();
         }
 
-        self.status_message = "Workspace hydrated — Tree-sitter + LSP active".to_string();
+        self.status_message =
+            "Workspace hydrated — Tree-sitter + LSP + AI Terminal active".to_string();
         cx.notify();
     }
 
@@ -388,6 +399,7 @@ impl WorkspaceView {
             OpenBuffer {
                 editor_state: editor_state.clone(),
                 dirty: false,
+                suppress_next_change: false,
                 last_diags: Vec::new(),
                 _subscription: subscription,
             },
@@ -409,10 +421,14 @@ impl WorkspaceView {
         editor_state: Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let content = editor_state.read(cx).value().to_string();
         if let Some(buf) = self.buffers.get_mut(rel_path) {
+            if buf.suppress_next_change {
+                buf.suppress_next_change = false;
+                return;
+            }
             buf.dirty = true;
         }
+        let content = editor_state.read(cx).value().to_string();
         if self.model.workspace_id.is_empty() {
             cx.notify();
             return;
@@ -437,48 +453,107 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn start_lsp_poll_loop(&mut self, cx: &mut Context<Self>) {
+    fn start_lsp_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.workspace_id.is_empty() {
             return;
         }
-        self._lsp_poll_task = Some(cx.spawn(async move |this, cx| loop {
+        self._lsp_poll_task = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(450))
                 .await;
             let keep_going = this
-                .update(cx, |this, cx| {
-                    if this.model.workspace_id.is_empty() || this.active_file.is_empty() {
+                .update_in(cx, |this, window, cx| {
+                    if this.model.workspace_id.is_empty() {
                         return true;
                     }
                     let ws_id = this.model.workspace_id.clone();
-                    let active = this.active_file.clone();
-                    let status = this.workspace_handler.lsp_status(&ws_id, &active);
-                    let mut changed = status != this.lsp_status;
-                    if changed {
-                        if let Some(ref hint) = status.hint {
-                            this.status_message = format!("{} — install via: {hint}", status.label);
-                        } else if status.ready {
-                            this.status_message = format!("{} ready for {active}", status.label);
+                    let mut changed = false;
+
+                    if !this.active_file.is_empty() {
+                        let active = this.active_file.clone();
+                        let status = this.workspace_handler.lsp_status(&ws_id, &active);
+                        if status != this.lsp_status {
+                            changed = true;
+                            if let Some(ref hint) = status.hint {
+                                this.status_message =
+                                    format!("{} — install via: {hint}", status.label);
+                            } else if status.ready {
+                                this.status_message =
+                                    format!("{} ready for {active}", status.label);
+                            }
+                        }
+                        this.lsp_status = status;
+
+                        let diags = this.workspace_handler.lsp_diagnostics(&ws_id, &active);
+                        if let Some(buf) = this.buffers.get_mut(&active) {
+                            if buf.last_diags != diags {
+                                buf.last_diags = diags.clone();
+                                let ed = buf.editor_state.clone();
+                                ed.update(cx, |state, cx| {
+                                    let rope = state.text().clone();
+                                    if let Some(set) = state.diagnostics_mut() {
+                                        set.reset(&rope);
+                                        set.extend(diags);
+                                    }
+                                    cx.notify();
+                                });
+                                changed = true;
+                            }
                         }
                     }
-                    this.lsp_status = status;
 
-                    let diags = this.workspace_handler.lsp_diagnostics(&ws_id, &active);
-                    if let Some(buf) = this.buffers.get_mut(&active) {
-                        if buf.last_diags != diags {
-                            buf.last_diags = diags.clone();
-                            let ed = buf.editor_state.clone();
-                            ed.update(cx, |state, cx| {
-                                let rope = state.text().clone();
-                                if let Some(set) = state.diagnostics_mut() {
-                                    set.reset(&rope);
-                                    set.extend(diags);
-                                }
-                                cx.notify();
+                    // Sync external edits from the embedded AI terminal / filesystem watcher.
+                    let disk_changes = this.workspace_handler.poll_workspace_changes(&ws_id);
+                    if let Some(summary) = disk_changes.provenance_summary {
+                        if this.model.provenance_summary != summary {
+                            this.model.provenance_summary = summary;
+                            changed = true;
+                        }
+                    }
+                    if let Some(new_files) = disk_changes.updated_file_list {
+                        if this.model.files != new_files {
+                            let items = build_file_tree(&new_files);
+                            this.model.files = new_files;
+                            this.tree_state.update(cx, |tree, cx| {
+                                tree.set_items(items, cx);
                             });
                             changed = true;
                         }
                     }
+                    let mut reloaded_any = false;
+                    for rel_path in &disk_changes.changed_files {
+                        if let Some(buf) = this.buffers.get_mut(rel_path) {
+                            if let Ok(disk_text) =
+                                this.workspace_handler.read_file(&ws_id, rel_path)
+                            {
+                                let current_text = buf.editor_state.read(cx).value().to_string();
+                                if disk_text != current_text {
+                                    buf.suppress_next_change = true;
+                                    buf.dirty = false;
+                                    let ed = buf.editor_state.clone();
+                                    let text_for_lsp = disk_text.clone();
+                                    ed.update(cx, |state, cx| {
+                                        state.set_value(disk_text, window, cx);
+                                    });
+                                    this.workspace_handler.lsp_change_document(
+                                        &ws_id,
+                                        rel_path,
+                                        &text_for_lsp,
+                                    );
+                                    reloaded_any = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if !disk_changes.changed_files.is_empty() || reloaded_any {
+                        this.schedule_diff_refresh(cx);
+                        if reloaded_any {
+                            this.status_message = "Synced external agent changes".to_string();
+                        }
+                        changed = true;
+                    }
+
                     if changed {
                         cx.notify();
                     }
@@ -1194,11 +1269,6 @@ impl WorkspaceView {
             RightPaneTab::Brief => 0,
             RightPaneTab::Agent => 1,
         };
-        let agent_text = if self.model.agent_transcript.is_empty() {
-            "No ACP turns yet. Send a prompt to your local agent.".to_string()
-        } else {
-            self.model.agent_transcript.join("\n")
-        };
 
         let top_panel = div()
             .v_flex()
@@ -1223,13 +1293,17 @@ impl WorkspaceView {
                             .underline()
                             .selected_index(right_idx)
                             .child(Tab::new().label("Problem Brief"))
-                            .child(Tab::new().label("Local Agent (ACP)"))
-                            .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                            .child(Tab::new().label("AI Terminal"))
+                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                 this.right_tab = if *idx == 0 {
                                     RightPaneTab::Brief
                                 } else {
                                     RightPaneTab::Agent
                                 };
+                                if this.right_tab == RightPaneTab::Agent {
+                                    let focus = this.terminal_view.read(cx).focus_handle();
+                                    window.focus(&focus, cx);
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -1247,13 +1321,10 @@ impl WorkspaceView {
                     .into_any_element(),
                 RightPaneTab::Agent => div()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
-                    .p_3()
-                    .overflow_y_scrollbar()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(agent_text)
+                    .overflow_hidden()
+                    .child(self.terminal_view.clone())
                     .into_any_element(),
             });
 

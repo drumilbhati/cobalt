@@ -5,6 +5,7 @@
 //! same `AgentTransport` trait.
 
 pub mod acp;
+pub mod pty;
 
 use std::path::{Path, PathBuf};
 

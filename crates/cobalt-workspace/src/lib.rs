@@ -3,6 +3,9 @@
 //! `.patch` diffs against the base commit, and executing local public tests.
 
 pub mod bundle;
+pub mod watcher;
+
+pub use watcher::{WorkspaceDiskChanges, WorkspaceWatcher};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

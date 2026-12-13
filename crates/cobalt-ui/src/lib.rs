@@ -5,6 +5,7 @@
 
 mod auth_view;
 mod catalog_view;
+mod terminal_view;
 mod workspace_view;
 
 use std::rc::Rc;
@@ -69,7 +70,60 @@ impl Default for LspStatusSnapshot {
     }
 }
 
-/// Callback bridge for reading/writing workspace files, refreshing diffs, running tests, and LSP intelligence.
+/// Local CLI or shell option that can be launched inside the workspace terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalCliOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalColorDto {
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSpanDto {
+    pub text: String,
+    pub fg: TerminalColorDto,
+    pub bg: TerminalColorDto,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalRowDto {
+    pub spans: Vec<TerminalSpanDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSnapshotDto {
+    pub generation: u64,
+    pub cli_id: String,
+    pub cli_label: String,
+    pub rows: Vec<TerminalRowDto>,
+    pub rows_count: u16,
+    pub cols_count: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub show_cursor: bool,
+    pub exited: bool,
+    pub exit_status: Option<String>,
+}
+
+/// External disk modifications detected in the active problem workspace.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceChangesDto {
+    pub changed_files: Vec<String>,
+    pub updated_file_list: Option<Vec<String>>,
+    pub provenance_summary: Option<String>,
+}
+
+/// Callback bridge for reading/writing workspace files, refreshing diffs, running tests, LSP, and embedded terminal.
 pub trait WorkspaceHandler: Send + Sync + 'static {
     fn read_file(&self, workspace_id: &str, rel_path: &str) -> Result<String, String>;
     fn write_file(&self, workspace_id: &str, rel_path: &str, content: &str) -> Result<(), String>;
@@ -128,6 +182,42 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
 
     fn resolve_workspace_uri(&self, _workspace_id: &str, _uri: &str) -> Option<String> {
         None
+    }
+
+    fn list_available_clis(&self) -> Vec<TerminalCliOption> {
+        Vec::new()
+    }
+
+    fn terminal_start(
+        &self,
+        _workspace_id: &str,
+        _cli_id: &str,
+        _rows: u16,
+        _cols: u16,
+    ) -> Result<(), String> {
+        Err("Terminal not configured".to_string())
+    }
+
+    fn terminal_write(&self, _workspace_id: &str, _bytes: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn terminal_resize(&self, _workspace_id: &str, _rows: u16, _cols: u16) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn terminal_snapshot(
+        &self,
+        _workspace_id: &str,
+        _scroll_offset: usize,
+    ) -> Option<TerminalSnapshotDto> {
+        None
+    }
+
+    fn terminal_close(&self, _workspace_id: &str) {}
+
+    fn poll_workspace_changes(&self, _workspace_id: &str) -> WorkspaceChangesDto {
+        WorkspaceChangesDto::default()
     }
 }
 

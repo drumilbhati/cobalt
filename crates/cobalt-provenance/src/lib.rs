@@ -43,6 +43,8 @@ pub struct ProvenanceEngine {
     events: Vec<ProvenanceEvent>,
     /// Tracks the most recent timestamp an agent touched or proposed a diff for a path.
     recent_agent_paths: HashMap<String, DateTime<Utc>>,
+    /// Tracks the most recent timestamp the embedded AI terminal emitted output.
+    last_pty_activity: Option<DateTime<Utc>>,
 }
 
 impl ProvenanceEngine {
@@ -52,6 +54,7 @@ impl ProvenanceEngine {
             config: AttributionConfig::default(),
             events: Vec::new(),
             recent_agent_paths: HashMap::new(),
+            last_pty_activity: None,
         };
         engine.events.push(ProvenanceEvent::SessionStarted {
             timestamp: Utc::now(),
@@ -130,6 +133,42 @@ impl ProvenanceEngine {
         });
     }
 
+    /// Marks recent output activity from the embedded PTY terminal so disk edits
+    /// occurring within `agent_attribution_window` are attributed to the local CLI agent.
+    pub fn record_pty_activity(&mut self) {
+        self.last_pty_activity = Some(Utc::now());
+    }
+
+    /// Returns a compact human-readable provenance summary for the IDE status bar.
+    pub fn summary(&self, base_commit: &str) -> String {
+        let short_base = &base_commit[..base_commit.len().min(8)];
+        let mut agent_edits = 0usize;
+        let mut manual_edits = 0usize;
+        let mut bulk_edits = 0usize;
+        for ev in &self.events {
+            if let ProvenanceEvent::FileEditRecorded { attribution, .. } = ev {
+                match attribution {
+                    EditAttribution::AgentGenerated => agent_edits += 1,
+                    EditAttribution::ManualCandidate => manual_edits += 1,
+                    EditAttribution::UnattributedBulkInsert => bulk_edits += 1,
+                }
+            }
+        }
+        let total = self.events.len();
+        if agent_edits + manual_edits + bulk_edits == 0 {
+            format!("Provenance active · {total} events · base {short_base}")
+        } else {
+            format!(
+                "Provenance · {total} events ({agent_edits} agent, {manual_edits} manual{}) · base {short_base}",
+                if bulk_edits > 0 {
+                    format!(", {bulk_edits} bulk")
+                } else {
+                    String::new()
+                }
+            )
+        }
+    }
+
     pub fn events(&self) -> &[ProvenanceEvent] {
         &self.events
     }
@@ -153,6 +192,12 @@ impl ProvenanceEngine {
     fn classify_edit(&self, path: &str, lines_added: usize, now: DateTime<Utc>) -> EditAttribution {
         if let Some(agent_ts) = self.recent_agent_paths.get(path) {
             let elapsed = (now - *agent_ts).to_std().unwrap_or(Duration::MAX);
+            if elapsed <= self.config.agent_attribution_window {
+                return EditAttribution::AgentGenerated;
+            }
+        }
+        if let Some(pty_ts) = self.last_pty_activity {
+            let elapsed = (now - pty_ts).to_std().unwrap_or(Duration::MAX);
             if elapsed <= self.config.agent_attribution_window {
                 return EditAttribution::AgentGenerated;
             }

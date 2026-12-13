@@ -8,8 +8,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
+use cobalt_agent::pty::{PtyManager, TerminalColor, TerminalSnapshot};
 use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
@@ -20,11 +22,12 @@ use cobalt_protocol::{
 };
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{
-    AuthHandler, CatalogHandler, LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler,
-    WorkspaceViewModel,
+    AuthHandler, CatalogHandler, LspStatusSnapshot, PublicTestRunResult, TerminalCliOption,
+    TerminalColorDto, TerminalRowDto, TerminalSnapshotDto, TerminalSpanDto, WorkspaceChangesDto,
+    WorkspaceHandler, WorkspaceViewModel,
 };
 use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
-use cobalt_workspace::{copy_template_dir, ProblemWorkspace};
+use cobalt_workspace::{copy_template_dir, ProblemWorkspace, WorkspaceWatcher};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
@@ -118,10 +121,16 @@ impl AuthHandler for AppAuthHandler {
     }
 }
 
+struct LoadedWorkspace {
+    workspace: ProblemWorkspace,
+    watcher: Option<WorkspaceWatcher>,
+    provenance: ProvenanceEngine,
+}
+
 struct AppCatalogHandler {
     client: Option<ControlPlaneClient>,
     runtime: Arc<Runtime>,
-    workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
+    workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
 }
 
@@ -196,18 +205,32 @@ impl CatalogHandler for AppCatalogHandler {
         }
         self.lsp
             .register_workspace(&model.workspace_id, workspace.root());
+        let watcher = WorkspaceWatcher::start(workspace.root()).ok();
+        let provenance = ProvenanceEngine::new(
+            session_id,
+            workspace.manifest().id.clone(),
+            workspace.base_commit().to_string(),
+        );
         self.workspaces
             .lock()
             .expect("workspace registry poisoned")
-            .insert(model.workspace_id.clone(), workspace);
+            .insert(
+                model.workspace_id.clone(),
+                LoadedWorkspace {
+                    workspace,
+                    watcher,
+                    provenance,
+                },
+            );
         Ok(model)
     }
 }
 
 struct AppWorkspaceHandler {
     runtime: Arc<Runtime>,
-    workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
+    workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
+    pty: PtyManager,
 }
 
 impl AppWorkspaceHandler {
@@ -216,7 +239,7 @@ impl AppWorkspaceHandler {
             .lock()
             .expect("workspace registry poisoned")
             .get(workspace_id)
-            .cloned()
+            .map(|entry| entry.workspace.clone())
             .ok_or_else(|| format!("Workspace `{workspace_id}` not loaded"))
     }
 }
@@ -268,6 +291,16 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             } else {
                 "Test process exited with no output.".to_string()
             };
+        }
+        if let Some(entry) = self
+            .workspaces
+            .lock()
+            .expect("workspace registry poisoned")
+            .get_mut(workspace_id)
+        {
+            entry
+                .provenance
+                .record_local_test_run(run.passed, run.duration_ms);
         }
         Ok(PublicTestRunResult {
             passed: run.passed,
@@ -369,6 +402,142 @@ impl WorkspaceHandler for AppWorkspaceHandler {
         let canonical = file_path.canonicalize().unwrap_or(file_path);
         let rel = canonical.strip_prefix(&root).ok()?;
         Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn list_available_clis(&self) -> Vec<TerminalCliOption> {
+        self.pty
+            .list_clis()
+            .into_iter()
+            .map(|cli| TerminalCliOption {
+                id: cli.id,
+                label: cli.label,
+            })
+            .collect()
+    }
+
+    fn terminal_start(
+        &self,
+        workspace_id: &str,
+        cli_id: &str,
+        rows: u16,
+        cols: u16,
+    ) -> std::result::Result<(), String> {
+        let ws = self.get_workspace(workspace_id)?;
+        self.pty
+            .start_session(workspace_id, ws.root(), cli_id, rows, cols)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn terminal_write(&self, workspace_id: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        self.pty
+            .write_bytes(workspace_id, bytes)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn terminal_resize(
+        &self,
+        workspace_id: &str,
+        rows: u16,
+        cols: u16,
+    ) -> std::result::Result<(), String> {
+        self.pty
+            .resize(workspace_id, rows, cols)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn terminal_snapshot(
+        &self,
+        workspace_id: &str,
+        scroll_offset: usize,
+    ) -> Option<TerminalSnapshotDto> {
+        self.pty
+            .snapshot(workspace_id, scroll_offset)
+            .map(map_terminal_snapshot)
+    }
+
+    fn terminal_close(&self, workspace_id: &str) {
+        self.pty.close_session(workspace_id);
+    }
+
+    fn poll_workspace_changes(&self, workspace_id: &str) -> WorkspaceChangesDto {
+        let pty_active = self
+            .pty
+            .had_recent_output(workspace_id, Duration::from_secs(5));
+        let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
+        let Some(entry) = guard.get_mut(workspace_id) else {
+            return WorkspaceChangesDto::default();
+        };
+        if pty_active {
+            entry.provenance.record_pty_activity();
+        }
+        let changes = entry
+            .watcher
+            .as_ref()
+            .map(|w| w.drain_changes())
+            .unwrap_or_default();
+
+        for rel in &changes.changed_files {
+            entry.provenance.record_file_edit(rel.clone(), 1, 0, None);
+        }
+
+        let updated_file_list = if changes.tree_changed {
+            entry
+                .workspace
+                .list_files()
+                .ok()
+                .map(|paths| paths.into_iter().map(|p| p.display().to_string()).collect())
+        } else {
+            None
+        };
+
+        let provenance_summary = Some(entry.provenance.summary(entry.workspace.base_commit()));
+        WorkspaceChangesDto {
+            changed_files: changes.changed_files,
+            updated_file_list,
+            provenance_summary,
+        }
+    }
+}
+
+fn map_terminal_snapshot(snap: TerminalSnapshot) -> TerminalSnapshotDto {
+    TerminalSnapshotDto {
+        generation: snap.generation,
+        cli_id: snap.cli_id,
+        cli_label: snap.cli_label,
+        rows: snap
+            .rows
+            .into_iter()
+            .map(|row| TerminalRowDto {
+                spans: row
+                    .spans
+                    .into_iter()
+                    .map(|sp| TerminalSpanDto {
+                        text: sp.text,
+                        fg: map_terminal_color(sp.fg),
+                        bg: map_terminal_color(sp.bg),
+                        bold: sp.bold,
+                        italic: sp.italic,
+                        underline: sp.underline,
+                        inverse: sp.inverse,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        rows_count: snap.rows_count,
+        cols_count: snap.cols_count,
+        cursor_row: snap.cursor_row,
+        cursor_col: snap.cursor_col,
+        show_cursor: snap.show_cursor,
+        exited: snap.exited,
+        exit_status: snap.exit_status,
+    }
+}
+
+fn map_terminal_color(color: TerminalColor) -> TerminalColorDto {
+    match color {
+        TerminalColor::Default => TerminalColorDto::Default,
+        TerminalColor::Indexed(idx) => TerminalColorDto::Indexed(idx),
+        TerminalColor::Rgb(r, g, b) => TerminalColorDto::Rgb(r, g, b),
     }
 }
 
@@ -557,6 +726,7 @@ fn main() -> Result<()> {
 
     let workspaces = Arc::new(Mutex::new(HashMap::new()));
     let lsp = LspManager::new();
+    let pty = PtyManager::new();
 
     let catalog_handler = Arc::new(AppCatalogHandler {
         client: api_url.as_ref().map(ControlPlaneClient::new),
@@ -569,6 +739,7 @@ fn main() -> Result<()> {
         runtime: runtime.clone(),
         workspaces,
         lsp,
+        pty,
     });
 
     let auth_handler = Arc::new(AppAuthHandler {
