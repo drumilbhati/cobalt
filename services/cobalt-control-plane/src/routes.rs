@@ -13,7 +13,9 @@ use cobalt_protocol::{
     ArchiveBundleKind, ArchiveBundleResponse, AssessmentSession, AuthResponse, AuthSession,
     AuthenticatedUser, B2bInviteRedeemRequest, CreateSessionRequest, LogoutRequest,
     OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig, ProblemArchetype,
-    ProblemLanguageOption, ProblemSummary, RefreshTokenRequest, SaveSolutionArchiveRequest,
+    ProblemLanguageOption, ProblemSummary, ProctorAnomaly, ProctorAnomalySeverity,
+    ProctorBatchRequest, ProctorSessionReport, ProctorSnapshotSummary,
+    ProctorSnapshotUploadRequest, RefreshTokenRequest, SaveSolutionArchiveRequest,
     SaveStarterArchiveRequest, SavedWorkspaceSummary, SessionBundleResponse, SessionMode,
     SessionState,
 };
@@ -54,6 +56,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/archive/starter", post(save_starter_archive))
         .route("/v1/archive/{id}/solution", post(save_solution_archive))
         .route("/v1/archive/{id}/bundle", get(get_archive_bundle))
+        .route("/v1/proctor/events", post(post_proctor_events))
+        .route("/v1/proctor/snapshots", post(post_proctor_snapshot))
+        .route("/v1/proctor/{id}", get(get_proctor_report))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -962,5 +967,225 @@ async fn get_archive_bundle(
         sha256_hex,
         base_commit_sha: rec.get("base_commit_sha"),
         unified_patch: rec.get("unified_patch"),
+    }))
+}
+
+async fn post_proctor_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ProctorBatchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+    let mut inserted = 0usize;
+
+    if let Some(consent) = &body.consent {
+        let payload = serde_json::to_value(consent).map_err(ApiError::internal)?;
+        sqlx::query(
+            "INSERT INTO proctor_events (id, workspace_id, user_id, event_kind, severity, message, payload_json, recorded_at)
+             VALUES ($1, $2, $3, 'consent', NULL, NULL, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(body.workspace_id)
+        .bind(claims.sub)
+        .bind(payload)
+        .bind(consent.consented_at)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+        inserted += 1;
+    }
+
+    for sample in &body.samples {
+        let payload = serde_json::to_value(sample).map_err(ApiError::internal)?;
+        sqlx::query(
+            "INSERT INTO proctor_events (id, workspace_id, user_id, event_kind, severity, message, payload_json, recorded_at)
+             VALUES ($1, $2, $3, 'sample', NULL, NULL, $4, $5)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(body.workspace_id)
+        .bind(claims.sub)
+        .bind(payload)
+        .bind(sample.captured_at)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+        inserted += 1;
+    }
+
+    for anomaly in &body.anomalies {
+        let sev = match anomaly.severity {
+            ProctorAnomalySeverity::Warning => "warning",
+            ProctorAnomalySeverity::Flag => "flag",
+        };
+        let payload = serde_json::to_value(anomaly).map_err(ApiError::internal)?;
+        sqlx::query(
+            "INSERT INTO proctor_events (id, workspace_id, user_id, event_kind, severity, message, payload_json, recorded_at)
+             VALUES ($1, $2, $3, 'anomaly', $4, $5, $6, $7)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(anomaly.id)
+        .bind(body.workspace_id)
+        .bind(claims.sub)
+        .bind(sev)
+        .bind(&anomaly.message)
+        .bind(payload)
+        .bind(anomaly.detected_at)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+        inserted += 1;
+    }
+
+    Ok(Json(json!({ "ok": true, "inserted": inserted })))
+}
+
+async fn post_proctor_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ProctorSnapshotUploadRequest>,
+) -> Result<Json<ProctorSnapshotSummary>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+    let image_bytes = BASE64.decode(body.image_base64.trim()).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("invalid base64 snapshot: {err}"),
+        )
+    })?;
+
+    let computed_sha = hex::encode(Sha256::digest(&image_bytes));
+    if !body.sha256_hex.is_empty() && body.sha256_hex != computed_sha {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "snapshot sha256 mismatch",
+        ));
+    }
+
+    let snap_id = Uuid::new_v4();
+    let mime_type = if body.mime_type.contains("png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    let ext = if mime_type == "image/png" {
+        "png"
+    } else {
+        "jpg"
+    };
+    let object_key = format!(
+        "proctor/{}/{}/{snap_id}.{ext}",
+        claims.sub, body.workspace_id
+    );
+    state
+        .storage
+        .put_object(&object_key, image_bytes, mime_type)
+        .await
+        .map_err(ApiError::internal)?;
+
+    sqlx::query(
+        "INSERT INTO proctor_snapshots
+         (id, workspace_id, user_id, object_key, sha256_hex, mime_type, display_count, active_app, active_window_title, captured_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(snap_id)
+    .bind(body.workspace_id)
+    .bind(claims.sub)
+    .bind(&object_key)
+    .bind(&computed_sha)
+    .bind(&body.mime_type)
+    .bind(body.display_count as i32)
+    .bind(&body.active_app)
+    .bind(&body.active_window_title)
+    .bind(body.captured_at)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let download_url = state
+        .storage
+        .presign_get_url(&object_key, 900)
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(ProctorSnapshotSummary {
+        id: snap_id,
+        captured_at: body.captured_at,
+        display_count: body.display_count,
+        active_app: body.active_app,
+        active_window_title: body.active_window_title,
+        sha256_hex: computed_sha,
+        download_url,
+    }))
+}
+
+async fn get_proctor_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<Uuid>,
+) -> Result<Json<ProctorSessionReport>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let samples_row = sqlx::query(
+        "SELECT COUNT(*)::BIGINT AS cnt FROM proctor_events WHERE workspace_id = $1 AND user_id = $2 AND event_kind = 'sample'",
+    )
+    .bind(workspace_id)
+    .bind(claims.sub)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let samples_count = samples_row.get::<i64, _>("cnt").max(0) as usize;
+
+    let anomaly_rows = sqlx::query(
+        "SELECT payload_json FROM proctor_events
+         WHERE workspace_id = $1 AND user_id = $2 AND event_kind = 'anomaly'
+         ORDER BY recorded_at ASC",
+    )
+    .bind(workspace_id)
+    .bind(claims.sub)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let mut anomalies = Vec::with_capacity(anomaly_rows.len());
+    for row in anomaly_rows {
+        let payload: serde_json::Value = row.get("payload_json");
+        if let Ok(parsed) = serde_json::from_value::<ProctorAnomaly>(payload) {
+            anomalies.push(parsed);
+        }
+    }
+
+    let snap_rows = sqlx::query(
+        "SELECT id, object_key, sha256_hex, display_count, active_app, active_window_title, captured_at
+         FROM proctor_snapshots
+         WHERE workspace_id = $1 AND user_id = $2
+         ORDER BY captured_at ASC",
+    )
+    .bind(workspace_id)
+    .bind(claims.sub)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let mut snapshots = Vec::with_capacity(snap_rows.len());
+    for row in snap_rows {
+        let object_key: String = row.get("object_key");
+        let download_url = state
+            .storage
+            .presign_get_url(&object_key, 900)
+            .map_err(ApiError::internal)?;
+        snapshots.push(ProctorSnapshotSummary {
+            id: row.get("id"),
+            captured_at: row.get("captured_at"),
+            display_count: row.get::<i32, _>("display_count").max(0) as u32,
+            active_app: row.get("active_app"),
+            active_window_title: row.get("active_window_title"),
+            sha256_hex: row.get("sha256_hex"),
+            download_url,
+        });
+    }
+
+    Ok(Json(ProctorSessionReport {
+        workspace_id,
+        samples_count,
+        anomalies,
+        snapshots,
     }))
 }

@@ -180,6 +180,11 @@ pub struct WorkspaceView {
     archiving: bool,
     last_test_run: Option<PublicTestRunResult>,
     lsp_status: LspStatusSnapshot,
+    proctor_status_label: String,
+    proctor_anomaly_count: usize,
+    proctor_warning: Option<String>,
+    dismissed_warning: Option<String>,
+    proctor_tick_counter: u32,
     status_message: String,
     _diff_task: Option<Task<()>>,
     _lsp_poll_task: Option<Task<()>>,
@@ -229,6 +234,11 @@ impl WorkspaceView {
             archiving: false,
             last_test_run: None,
             lsp_status: LspStatusSnapshot::default(),
+            proctor_status_label: String::new(),
+            proctor_anomaly_count: 0,
+            proctor_warning: None,
+            dismissed_warning: None,
+            proctor_tick_counter: 0,
             status_message: "Workspace ready".to_string(),
             _diff_task: None,
             _lsp_poll_task: None,
@@ -257,6 +267,11 @@ impl WorkspaceView {
         self.last_test_run = None;
         self.running_tests = false;
         self.archiving = false;
+        self.proctor_status_label = model.proctor_summary.clone();
+        self.proctor_anomaly_count = 0;
+        self.proctor_warning = None;
+        self.dismissed_warning = None;
+        self.proctor_tick_counter = 0;
 
         let tree_items = build_file_tree(&model.files);
         self.tree_state.update(cx, |tree, cx| {
@@ -625,6 +640,37 @@ impl WorkspaceView {
                             this.status_message = "Synced external agent changes".to_string();
                         }
                         changed = true;
+                    }
+
+                    if this.model.proctor_enabled {
+                        let should_poll_proctor = this.proctor_tick_counter.is_multiple_of(14);
+                        this.proctor_tick_counter = this.proctor_tick_counter.wrapping_add(1);
+                        if should_poll_proctor {
+                            let token = this
+                                .session
+                                .as_ref()
+                                .map(|s| s.access_token.clone())
+                                .unwrap_or_default();
+                            let tick = this.workspace_handler.poll_proctor(&token, &ws_id);
+                            if tick.enabled {
+                                if this.proctor_status_label != tick.status_label {
+                                    this.proctor_status_label = tick.status_label;
+                                    changed = true;
+                                }
+                                if this.proctor_anomaly_count != tick.anomaly_count {
+                                    this.proctor_anomaly_count = tick.anomaly_count;
+                                    changed = true;
+                                }
+                                if let Some(warn_msg) = tick.latest_warning {
+                                    if this.dismissed_warning.as_ref() != Some(&warn_msg)
+                                        && this.proctor_warning.as_ref() != Some(&warn_msg)
+                                    {
+                                        this.proctor_warning = Some(warn_msg);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if changed {
@@ -1896,6 +1942,26 @@ impl WorkspaceView {
                             .child(div().size(px(6.)).rounded_full().bg(colors::pass()))
                             .child(self.model.provenance_summary.clone()),
                     )
+                    .when(self.model.proctor_enabled, |row| {
+                        let label = if self.proctor_status_label.is_empty() {
+                            "Proctor: active".to_string()
+                        } else {
+                            self.proctor_status_label.clone()
+                        };
+                        let dot_color = if self.proctor_anomaly_count > 0 {
+                            colors::warning()
+                        } else {
+                            colors::pass()
+                        };
+                        row.child(vertical_divider(11.)).child(
+                            div()
+                                .h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                                .child(label),
+                        )
+                    })
                     .child(vertical_divider(11.))
                     .child(
                         div()
@@ -1949,12 +2015,52 @@ impl Render for WorkspaceView {
             );
         }
 
+        let warning_banner = self.proctor_warning.as_ref().map(|msg| {
+            let msg_copy = msg.clone();
+            div()
+                .h_flex()
+                .w_full()
+                .px(space::S3)
+                .py(space::S1)
+                .justify_between()
+                .items_center()
+                .gap(space::S2)
+                .bg(colors::bg_elevated())
+                .border_b_1()
+                .border_color(colors::warning())
+                .child(
+                    div()
+                        .h_flex()
+                        .gap(space::S2)
+                        .items_center()
+                        .child(div().size(px(6.)).rounded_full().bg(colors::warning()))
+                        .child(
+                            div()
+                                .text_size(type_scale::CONTROL)
+                                .text_color(colors::warning())
+                                .child(format!("Proctor Warning: {msg_copy}")),
+                        ),
+                )
+                .child(
+                    Button::new("dismiss-proctor-warning")
+                        .xsmall()
+                        .ghost()
+                        .rounded(radius::SM)
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismissed_warning = this.proctor_warning.take();
+                            cx.notify();
+                        })),
+                )
+        });
+
         div()
             .v_flex()
             .size_full()
             .bg(colors::bg_chrome())
             .text_color(colors::text_primary())
             .child(self.render_header(cx))
+            .when_some(warning_banner, |root, banner| root.child(banner))
             .child(
                 div()
                     .flex_1()

@@ -351,6 +351,131 @@ pub struct ArchiveBundleResponse {
     pub unified_patch: Option<String>,
 }
 
+/// Configuration for optional proctoring during an active workspace session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorConfig {
+    pub enabled: bool,
+    pub poll_interval_secs: u64,
+    pub snapshot_interval_secs: u64,
+    pub max_allowed_displays: u32,
+    pub flag_disallowed_processes: bool,
+    pub capture_screenshots: bool,
+}
+
+impl Default for ProctorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_interval_secs: 5,
+            snapshot_interval_secs: 30,
+            max_allowed_displays: 1,
+            flag_disallowed_processes: true,
+            capture_screenshots: true,
+        }
+    }
+}
+
+/// Explicit candidate consent captured before starting a proctored session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorConsentRecord {
+    pub consented: bool,
+    pub consented_at: DateTime<Utc>,
+    pub mode: SessionMode,
+    pub capture_screenshots: bool,
+    pub screen_recording_granted: bool,
+}
+
+/// OS-level proctoring metadata snapshot captured at a polling tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorSample {
+    pub captured_at: DateTime<Utc>,
+    pub active_app: String,
+    pub active_window_title: String,
+    pub display_count: u32,
+    pub running_processes: Vec<String>,
+    pub cobalt_in_focus: bool,
+}
+
+/// Classification of proctoring anomalies flagged during a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProctorAnomalyKind {
+    MultiDisplay,
+    ExternalWindowFocus,
+    DisallowedProcess,
+    CapturePermissionRevoked,
+}
+
+/// Severity of a proctoring anomaly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProctorAnomalySeverity {
+    Warning,
+    Flag,
+}
+
+/// Flagged proctoring event stored in the signed session log and Control Plane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorAnomaly {
+    pub id: Uuid,
+    pub detected_at: DateTime<Utc>,
+    pub kind: ProctorAnomalyKind,
+    pub severity: ProctorAnomalySeverity,
+    pub message: String,
+    pub sample: ProctorSample,
+}
+
+/// Batch telemetry payload sent to `POST /v1/proctor/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorBatchRequest {
+    pub workspace_id: Uuid,
+    pub consent: Option<ProctorConsentRecord>,
+    pub samples: Vec<ProctorSample>,
+    pub anomalies: Vec<ProctorAnomaly>,
+}
+
+/// Low-FPS screen snapshot upload payload sent to `POST /v1/proctor/snapshots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorSnapshotUploadRequest {
+    pub workspace_id: Uuid,
+    pub captured_at: DateTime<Utc>,
+    pub display_count: u32,
+    pub active_app: String,
+    pub active_window_title: String,
+    pub mime_type: String,
+    pub image_base64: String,
+    pub sha256_hex: String,
+}
+
+/// Persisted snapshot entry returned by `GET /v1/proctor/{workspace_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorSnapshotSummary {
+    pub id: Uuid,
+    pub captured_at: DateTime<Utc>,
+    pub display_count: u32,
+    pub active_app: String,
+    pub active_window_title: String,
+    pub sha256_hex: String,
+    pub download_url: String,
+}
+
+/// Full proctoring timeline & presigned snapshots for a workspace session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorSessionReport {
+    pub workspace_id: Uuid,
+    pub samples_count: usize,
+    pub anomalies: Vec<ProctorAnomaly>,
+    pub snapshots: Vec<ProctorSnapshotSummary>,
+}
+
+/// Pre-flight OS screen-capture permission status shown in the Consent modal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProctorPermissionStatus {
+    pub screen_recording_granted: bool,
+    pub can_prompt: bool,
+    pub platform_note: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

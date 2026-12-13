@@ -8,11 +8,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use chrono::Utc;
 use cobalt_protocol::{
     default_topics, ArchiveBundleKind, AuthSession, CustomProblemSpec, ProblemArchetype,
-    SavedWorkspaceSummary, SessionMode, TopicDefinition, CUSTOM_DOMAINS, CUSTOM_FAILURE_MODES,
-    CUSTOM_FOCUS_AREAS, CUSTOM_REPO_SHAPES, CUSTOM_TIME_LIMITS, SUPPORTED_DIFFICULTIES,
-    SUPPORTED_LANGUAGES,
+    ProctorConsentRecord, ProctorPermissionStatus, SavedWorkspaceSummary, SessionMode,
+    TopicDefinition, CUSTOM_DOMAINS, CUSTOM_FAILURE_MODES, CUSTOM_FOCUS_AREAS, CUSTOM_REPO_SHAPES,
+    CUSTOM_TIME_LIMITS, SUPPORTED_DIFFICULTIES, SUPPORTED_LANGUAGES,
 };
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -80,10 +81,24 @@ const ARCHETYPE_OPTIONS: &[(&str, ProblemArchetype)] = &[
     ),
 ];
 
+#[derive(Clone)]
+enum PendingLaunchAction {
+    ScaffoldTopic(TopicDefinition),
+    OpenSaved {
+        workspace_id: Uuid,
+        title: String,
+        kind: ArchiveBundleKind,
+    },
+}
+
 pub struct CatalogView {
     catalog_handler: Arc<dyn CatalogHandler>,
     session: Option<AuthSession>,
     tab: CatalogTab,
+    self_proctor_b2c: bool,
+    pending_launch: Option<PendingLaunchAction>,
+    permission_status: Option<ProctorPermissionStatus>,
+    consent_screenshots: bool,
     topics: Vec<TopicDefinition>,
     categories: Vec<String>,
     selected_category: String,
@@ -240,6 +255,10 @@ impl CatalogView {
             catalog_handler,
             session: initial_session.clone(),
             tab: CatalogTab::Topics,
+            self_proctor_b2c: false,
+            pending_launch: None,
+            permission_status: None,
+            consent_screenshots: true,
             topics,
             categories,
             selected_category: "All".to_string(),
@@ -500,9 +519,40 @@ impl CatalogView {
         }));
     }
 
+    fn proctoring_required(&self) -> bool {
+        match &self.session {
+            Some(s) if s.mode == SessionMode::B2bAssessment => true,
+            Some(_) => self.self_proctor_b2c,
+            None => false,
+        }
+    }
+
+    fn open_consent_gate(&mut self, action: PendingLaunchAction, cx: &mut Context<Self>) {
+        self.permission_status = Some(self.catalog_handler.proctor_permission_status());
+        self.pending_launch = Some(action);
+        cx.notify();
+    }
+
     fn handle_scaffold_topic(
         &mut self,
         topic: TopicDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        if self.proctoring_required() {
+            self.open_consent_gate(PendingLaunchAction::ScaffoldTopic(topic), cx);
+            return;
+        }
+        self.execute_scaffold_topic(topic, None, window, cx);
+    }
+
+    fn execute_scaffold_topic(
+        &mut self,
+        topic: TopicDefinition,
+        proctor_consent: Option<ProctorConsentRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -526,7 +576,14 @@ impl CatalogView {
             let result = window
                 .background_executor()
                 .spawn(async move {
-                    handler.start_topic_scaffold(&token, topic, language, difficulty, cli_id)
+                    handler.start_topic_scaffold(
+                        &token,
+                        topic,
+                        language,
+                        difficulty,
+                        cli_id,
+                        proctor_consent,
+                    )
                 })
                 .await;
 
@@ -553,6 +610,32 @@ impl CatalogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy_label.is_some() {
+            return;
+        }
+        if self.proctoring_required() {
+            self.open_consent_gate(
+                PendingLaunchAction::OpenSaved {
+                    workspace_id,
+                    title,
+                    kind,
+                },
+                cx,
+            );
+            return;
+        }
+        self.execute_open_archived(workspace_id, title, kind, None, window, cx);
+    }
+
+    fn execute_open_archived(
+        &mut self,
+        workspace_id: Uuid,
+        title: String,
+        kind: ArchiveBundleKind,
+        proctor_consent: Option<ProctorConsentRecord>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -569,7 +652,9 @@ impl CatalogView {
         self._task = Some(cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { handler.open_saved_workspace(&token, workspace_id, kind) })
+                .spawn(async move {
+                    handler.open_saved_workspace(&token, workspace_id, kind, proctor_consent)
+                })
                 .await;
 
             let _ = this.update_in(window, |this, window, cx| {
@@ -642,6 +727,64 @@ impl CatalogView {
                     .flex_shrink_0()
                     .gap(space::S2)
                     .items_center()
+                    .when(
+                        self.session
+                            .as_ref()
+                            .is_some_and(|s| s.mode == SessionMode::B2cPractice),
+                        |row| {
+                            let proctor_btn_variant = ButtonCustomVariant::new(cx)
+                                .color(if self.self_proctor_b2c {
+                                    colors::accent_tint()
+                                } else {
+                                    colors::bg_elevated()
+                                })
+                                .foreground(colors::text_primary())
+                                .hover(colors::bg_hover())
+                                .active(colors::border_subtle());
+                            row.child(
+                                Button::new("b2c-self-proctor-toggle")
+                                    .xsmall()
+                                    .custom(proctor_btn_variant)
+                                    .rounded(radius::SM)
+                                    .border_1()
+                                    .border_color(if self.self_proctor_b2c {
+                                        colors::accent()
+                                    } else {
+                                        colors::border_subtle()
+                                    })
+                                    .label(if self.self_proctor_b2c {
+                                        "Self-Proctor: On"
+                                    } else {
+                                        "Self-Proctor: Off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.self_proctor_b2c = !this.self_proctor_b2c;
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
+                    .when(
+                        self.session
+                            .as_ref()
+                            .is_some_and(|s| s.mode == SessionMode::B2bAssessment),
+                        |row| {
+                            row.child(
+                                div()
+                                    .px(space::S2)
+                                    .py(px(2.))
+                                    .rounded(radius::SM)
+                                    .border_1()
+                                    .border_color(colors::accent())
+                                    .bg(colors::accent_tint())
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_primary())
+                                    .child("Proctored Exam"),
+                            )
+                        },
+                    )
+                    .child(vertical_divider(14.))
                     .child(
                         div()
                             .text_size(type_scale::CONTROL)
@@ -1568,6 +1711,279 @@ fn count_patch_lines(patch: &str) -> (usize, usize) {
     (added, removed)
 }
 
+impl CatalogView {
+    fn render_consent_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pending = self.pending_launch.clone()?;
+        let is_b2b = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.mode == SessionMode::B2bAssessment);
+        let perm = self
+            .permission_status
+            .clone()
+            .unwrap_or(ProctorPermissionStatus {
+                screen_recording_granted: false,
+                can_prompt: false,
+                platform_note: String::new(),
+            });
+
+        let secondary_btn = ButtonCustomVariant::new(cx)
+            .color(colors::bg_workspace())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
+
+        let snapshot_toggle_variant = ButtonCustomVariant::new(cx)
+            .color(if self.consent_screenshots {
+                colors::accent_tint()
+            } else {
+                colors::bg_workspace()
+            })
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
+
+        Some(
+            div()
+                .id("proctor-consent-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000A8))
+                .p(space::S5)
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .max_w(px(520.))
+                        .p(space::S5)
+                        .gap(space::S3)
+                        .rounded(radius::MD)
+                        .bg(colors::bg_elevated())
+                        .border_1()
+                        .border_color(colors::border_focus())
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap(space::S1)
+                                .child(
+                                    div()
+                                        .text_size(type_scale::SECTION_HEADER)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(if is_b2b {
+                                            "Employer Assessment Proctoring Consent"
+                                        } else {
+                                            "Self-Proctoring Session Consent"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(type_scale::CONTROL)
+                                        .text_color(colors::text_secondary())
+                                        .child("Cobalt records only explicit session integrity telemetry while this workspace is open:"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .p(space::S3)
+                                .gap(space::S1)
+                                .rounded(radius::SM)
+                                .bg(colors::bg_workspace())
+                                .border_1()
+                                .border_color(colors::border_subtle())
+                                .text_size(type_scale::CONTROL)
+                                .text_color(colors::text_secondary())
+                                .child("• Active application & window title metadata")
+                                .child("• Connected display count & running process names")
+                                .child("• Periodic low-FPS screen snapshots (stored in Neon Object Storage)")
+                                .child("• Real-time UI warnings + flagged session log entries on anomalies"),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap(space::S2)
+                                .p(space::S2)
+                                .rounded(radius::SM)
+                                .bg(colors::bg_workspace())
+                                .border_1()
+                                .border_color(colors::border_subtle())
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_1()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .gap(space::S2)
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(if perm.screen_recording_granted {
+                                                            colors::pass()
+                                                        } else {
+                                                            colors::warning()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(type_scale::CONTROL)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors::text_primary())
+                                                        .child(if perm.screen_recording_granted {
+                                                            "Screen Recording: Granted"
+                                                        } else {
+                                                            "Screen Recording: Permission Needed"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(type_scale::META)
+                                                .text_color(colors::text_muted())
+                                                .child(perm.platform_note),
+                                        ),
+                                )
+                                .when(!perm.screen_recording_granted && perm.can_prompt, |row| {
+                                    row.child(
+                                        Button::new("grant-screen-recording")
+                                            .xsmall()
+                                            .custom(secondary_btn)
+                                            .rounded(radius::SM)
+                                            .border_1()
+                                            .border_color(colors::border_subtle())
+                                            .label("Grant Access")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.permission_status = Some(
+                                                    this.catalog_handler
+                                                        .request_proctor_permission(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .when(!is_b2b, |modal| {
+                            modal.child(
+                                div()
+                                    .h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(type_scale::CONTROL)
+                                            .text_color(colors::text_secondary())
+                                            .child("Include low-FPS screen snapshots"),
+                                    )
+                                    .child(
+                                        Button::new("toggle-consent-snapshots")
+                                            .xsmall()
+                                            .custom(snapshot_toggle_variant)
+                                            .rounded(radius::SM)
+                                            .border_1()
+                                            .border_color(if self.consent_screenshots {
+                                                colors::accent()
+                                            } else {
+                                                colors::border_subtle()
+                                            })
+                                            .label(if self.consent_screenshots {
+                                                "Snapshots: On"
+                                            } else {
+                                                "Snapshots: Off"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.consent_screenshots =
+                                                    !this.consent_screenshots;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_end()
+                                .gap(space::S2)
+                                .pt(space::S1)
+                                .child(
+                                    Button::new("consent-cancel")
+                                        .small()
+                                        .custom(secondary_btn)
+                                        .rounded(radius::SM)
+                                        .border_1()
+                                        .border_color(colors::border_subtle())
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_launch = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("consent-accept")
+                                        .small()
+                                        .primary()
+                                        .rounded(radius::SM)
+                                        .label("I Consent & Start Session")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let mode = this
+                                                .session
+                                                .as_ref()
+                                                .map(|s| s.mode)
+                                                .unwrap_or(SessionMode::B2cPractice);
+                                            let capture = is_b2b || this.consent_screenshots;
+                                            let granted = this
+                                                .permission_status
+                                                .as_ref()
+                                                .is_some_and(|p| p.screen_recording_granted);
+                                            let consent = ProctorConsentRecord {
+                                                consented: true,
+                                                consented_at: Utc::now(),
+                                                mode,
+                                                capture_screenshots: capture,
+                                                screen_recording_granted: granted,
+                                            };
+                                            this.pending_launch = None;
+                                            match pending.clone() {
+                                                PendingLaunchAction::ScaffoldTopic(topic) => {
+                                                    this.execute_scaffold_topic(
+                                                        topic,
+                                                        Some(consent),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                PendingLaunchAction::OpenSaved {
+                                                    workspace_id,
+                                                    title,
+                                                    kind,
+                                                } => {
+                                                    this.execute_open_archived(
+                                                        workspace_id,
+                                                        title,
+                                                        kind,
+                                                        Some(consent),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for CatalogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error_banner = self.error_message.as_ref().map(|msg| {
@@ -1588,6 +2004,7 @@ impl Render for CatalogView {
 
         div()
             .v_flex()
+            .relative()
             .size_full()
             .bg(colors::bg_chrome())
             .text_color(colors::text_primary())
@@ -1617,5 +2034,8 @@ impl Render for CatalogView {
                             }),
                     ),
             )
+            .when_some(self.render_consent_modal(cx), |root, modal| {
+                root.child(modal)
+            })
     }
 }

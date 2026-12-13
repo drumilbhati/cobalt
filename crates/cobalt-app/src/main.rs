@@ -10,7 +10,7 @@ mod archive_store;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -24,15 +24,17 @@ use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
 };
 use cobalt_lsp::{uri_to_path, LspManager, LspServerStatus};
+use cobalt_proctor::{default_proctor_provider, ProctorEngine, ProctorProvider};
 use cobalt_protocol::{
-    ArchiveBundleKind, AuthSession, OAuthProvider, ProblemArchetype, SaveSolutionArchiveRequest,
-    SaveStarterArchiveRequest, SavedWorkspaceSummary, TopicDefinition,
+    ArchiveBundleKind, AuthSession, OAuthProvider, ProblemArchetype, ProctorBatchRequest,
+    ProctorConfig, ProctorConsentRecord, ProctorPermissionStatus, ProctorSnapshotUploadRequest,
+    SaveSolutionArchiveRequest, SaveStarterArchiveRequest, SavedWorkspaceSummary, TopicDefinition,
 };
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{
-    AuthHandler, CatalogHandler, LspStatusSnapshot, PublicTestRunResult, TerminalCliOption,
-    TerminalColorDto, TerminalRowDto, TerminalSnapshotDto, TerminalSpanDto, WorkspaceChangesDto,
-    WorkspaceHandler, WorkspaceViewModel,
+    AuthHandler, CatalogHandler, LspStatusSnapshot, ProctorTickDto, PublicTestRunResult,
+    TerminalCliOption, TerminalColorDto, TerminalRowDto, TerminalSnapshotDto, TerminalSpanDto,
+    WorkspaceChangesDto, WorkspaceHandler, WorkspaceViewModel,
 };
 use cobalt_workspace::bundle::{
     default_workspace_cache_root, hydrate_from_tar_gz, hydrate_solution_archive, pack_dir_to_tar_gz,
@@ -141,6 +143,9 @@ struct LoadedWorkspace {
     workspace: ProblemWorkspace,
     watcher: Option<WorkspaceWatcher>,
     provenance: ProvenanceEngine,
+    proctor: Option<ProctorEngine>,
+    consent_uploaded: bool,
+    last_snapshot_at: Option<Instant>,
 }
 
 struct AppCatalogHandler {
@@ -149,6 +154,7 @@ struct AppCatalogHandler {
     workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
     pty: PtyManager,
+    proctor_provider: Arc<dyn ProctorProvider>,
 }
 
 impl CatalogHandler for AppCatalogHandler {
@@ -163,6 +169,14 @@ impl CatalogHandler for AppCatalogHandler {
             .collect()
     }
 
+    fn proctor_permission_status(&self) -> ProctorPermissionStatus {
+        self.proctor_provider.permission_status()
+    }
+
+    fn request_proctor_permission(&self) -> ProctorPermissionStatus {
+        self.proctor_provider.request_screen_permission()
+    }
+
     fn start_topic_scaffold(
         &self,
         _access_token: &str,
@@ -170,6 +184,7 @@ impl CatalogHandler for AppCatalogHandler {
         language: String,
         difficulty: String,
         generator_cli_id: String,
+        proctor_consent: Option<ProctorConsentRecord>,
     ) -> std::result::Result<WorkspaceViewModel, String> {
         let workspace_uuid = Uuid::new_v4();
         let workspace_dir = default_workspace_cache_root().join(workspace_uuid.to_string());
@@ -206,7 +221,7 @@ impl CatalogHandler for AppCatalogHandler {
         )
         .map_err(|e| format!("{e:#}"))?;
 
-        let model = build_workspace_view_model(
+        let mut model = build_workspace_view_model(
             workspace_uuid,
             &workspace,
             true,
@@ -214,6 +229,11 @@ impl CatalogHandler for AppCatalogHandler {
             Some(SCAFFOLD_TRIGGER_LINE.to_string()),
         )
         .map_err(|e| format!("{e:#}"))?;
+        let proctor = build_proctor_engine(workspace_uuid, proctor_consent);
+        if proctor.is_some() {
+            model.proctor_enabled = true;
+            model.proctor_summary = "Proctor: active".to_string();
+        }
 
         self.lsp
             .register_workspace(&model.workspace_id, workspace.root());
@@ -239,6 +259,9 @@ impl CatalogHandler for AppCatalogHandler {
                     workspace,
                     watcher,
                     provenance,
+                    proctor,
+                    consent_uploaded: false,
+                    last_snapshot_at: None,
                 },
             );
 
@@ -262,6 +285,7 @@ impl CatalogHandler for AppCatalogHandler {
         access_token: &str,
         archive_id: Uuid,
         kind: ArchiveBundleKind,
+        proctor_consent: Option<ProctorConsentRecord>,
     ) -> std::result::Result<WorkspaceViewModel, String> {
         let meta = self
             .list_saved_workspaces(access_token)?
@@ -372,9 +396,14 @@ impl CatalogHandler for AppCatalogHandler {
             .map(|m| m.difficulty.clone())
             .unwrap_or_else(|| "medium".to_string());
 
-        let model =
+        let mut model =
             build_workspace_view_model(local_ws_id, &workspace, false, generator_cli.clone(), None)
                 .map_err(|e| format!("{e:#}"))?;
+        let proctor = build_proctor_engine(local_ws_id, proctor_consent);
+        if proctor.is_some() {
+            model.proctor_enabled = true;
+            model.proctor_summary = "Proctor: active".to_string();
+        }
 
         self.lsp
             .register_workspace(&model.workspace_id, workspace.root());
@@ -400,6 +429,9 @@ impl CatalogHandler for AppCatalogHandler {
                     workspace,
                     watcher,
                     provenance,
+                    proctor,
+                    consent_uploaded: false,
+                    last_snapshot_at: None,
                 },
             );
 
@@ -413,6 +445,7 @@ struct AppWorkspaceHandler {
     workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
     pty: PtyManager,
+    proctor_provider: Arc<dyn ProctorProvider>,
 }
 
 impl AppWorkspaceHandler {
@@ -845,6 +878,120 @@ impl WorkspaceHandler for AppWorkspaceHandler {
 
         Ok("Saved solution archive locally (~/.cobalt/archive)".to_string())
     }
+
+    fn poll_proctor(&self, access_token: &str, workspace_id: &str) -> ProctorTickDto {
+        let perm = self.proctor_provider.permission_status();
+        let Ok(sample) = self.proctor_provider.sample_metadata() else {
+            return ProctorTickDto::default();
+        };
+
+        let (ws_uuid, capture_due, consent_to_send, anomalies, total_anomalies) = {
+            let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
+            let Some(entry) = guard.get_mut(workspace_id) else {
+                return ProctorTickDto::default();
+            };
+            let Some(engine) = entry.proctor.as_mut() else {
+                return ProctorTickDto::default();
+            };
+
+            let anomalies = engine.record_sample(sample.clone(), perm.screen_recording_granted);
+            let total_anomalies = engine.anomalies().len();
+            let ws_uuid = engine.workspace_id();
+            let capture_screenshots = engine.config().capture_screenshots
+                && engine
+                    .consent()
+                    .is_some_and(|c| c.capture_screenshots && c.consented)
+                && perm.screen_recording_granted;
+            let interval = Duration::from_secs(engine.config().snapshot_interval_secs.max(15));
+            let due = capture_screenshots
+                && entry
+                    .last_snapshot_at
+                    .is_none_or(|prev| prev.elapsed() >= interval);
+            if due {
+                entry.last_snapshot_at = Some(Instant::now());
+            }
+            let consent_to_send = if !entry.consent_uploaded {
+                entry.consent_uploaded = true;
+                engine.consent().cloned()
+            } else {
+                None
+            };
+            (ws_uuid, due, consent_to_send, anomalies, total_anomalies)
+        };
+
+        let latest_warning = anomalies.last().map(|a| a.message.clone());
+
+        if let Some(client) = self.client.clone() {
+            if !access_token.trim().is_empty() {
+                let token = access_token.to_string();
+                let batch = ProctorBatchRequest {
+                    workspace_id: ws_uuid,
+                    consent: consent_to_send,
+                    samples: vec![sample.clone()],
+                    anomalies,
+                };
+                let client_events = client.clone();
+                let token_events = token.clone();
+                self.runtime.spawn(async move {
+                    let _ = client_events
+                        .upload_proctor_events(&token_events, &batch)
+                        .await;
+                });
+
+                if capture_due {
+                    let provider = self.proctor_provider.clone();
+                    self.runtime.spawn(async move {
+                        let shot_res =
+                            tokio::task::spawn_blocking(move || provider.capture_screenshot())
+                                .await;
+                        if let Ok(Ok(Some(shot))) = shot_res {
+                            let req = ProctorSnapshotUploadRequest {
+                                workspace_id: ws_uuid,
+                                captured_at: sample.captured_at,
+                                display_count: sample.display_count,
+                                active_app: sample.active_app,
+                                active_window_title: sample.active_window_title,
+                                mime_type: shot.mime_type,
+                                image_base64: BASE64.encode(&shot.bytes),
+                                sha256_hex: shot.sha256_hex,
+                            };
+                            let _ = client.upload_proctor_snapshot(&token, &req).await;
+                        }
+                    });
+                }
+            }
+        }
+
+        ProctorTickDto {
+            enabled: true,
+            display_count: sample.display_count,
+            anomaly_count: total_anomalies,
+            latest_warning,
+            status_label: format!(
+                "Proctor: {} {} · {} flags",
+                sample.display_count,
+                if sample.display_count == 1 {
+                    "display"
+                } else {
+                    "displays"
+                },
+                total_anomalies
+            ),
+        }
+    }
+}
+
+fn build_proctor_engine(
+    workspace_id: Uuid,
+    consent: Option<ProctorConsentRecord>,
+) -> Option<ProctorEngine> {
+    let consent = consent.filter(|c| c.consented)?;
+    let config = ProctorConfig {
+        enabled: true,
+        capture_screenshots: consent.capture_screenshots,
+        ..ProctorConfig::default()
+    };
+    Some(ProctorEngine::new(workspace_id, config, consent))
 }
 
 fn archetype_str(a: ProblemArchetype) -> &'static str {
@@ -992,6 +1139,8 @@ fn build_workspace_view_model(
         scaffolding,
         preferred_cli_id,
         scaffold_trigger_command,
+        proctor_enabled: false,
+        proctor_summary: String::new(),
     })
 }
 
@@ -1032,6 +1181,7 @@ fn main() -> Result<()> {
     let workspaces = Arc::new(Mutex::new(HashMap::new()));
     let lsp = LspManager::new();
     let pty = PtyManager::new();
+    let proctor_provider: Arc<dyn ProctorProvider> = Arc::from(default_proctor_provider());
     let client = api_url.as_ref().map(ControlPlaneClient::new);
 
     let catalog_handler = Arc::new(AppCatalogHandler {
@@ -1040,6 +1190,7 @@ fn main() -> Result<()> {
         workspaces: workspaces.clone(),
         lsp: lsp.clone(),
         pty: pty.clone(),
+        proctor_provider: proctor_provider.clone(),
     });
 
     let workspace_handler = Arc::new(AppWorkspaceHandler {
@@ -1048,6 +1199,7 @@ fn main() -> Result<()> {
         workspaces,
         lsp,
         pty,
+        proctor_provider,
     });
 
     let auth_handler = Arc::new(AppAuthHandler {

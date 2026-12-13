@@ -1,0 +1,16 @@
+[package]
+name = "cobalt-proctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cobalt-protocol = { path = "../cobalt-protocol" }
+hex.workspace = true
+image.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true

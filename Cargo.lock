@@ -1021,6 +1021,7 @@ dependencies = [
  "cobalt-api",
  "cobalt-auth",
  "cobalt-lsp",
+ "cobalt-proctor",
  "cobalt-protocol",
  "cobalt-provenance",
  "cobalt-ui",
@@ -1096,6 +1097,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cobalt-proctor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "cobalt-protocol",
+ "hex",
+ "image",
+ "serde",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "cobalt-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1126,6 +1142,7 @@ name = "cobalt-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "cobalt-protocol",
  "gpui-kit",
  "lsp-types",

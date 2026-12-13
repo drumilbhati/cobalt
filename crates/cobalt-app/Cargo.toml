@@ -28,6 +28,7 @@ cobalt-agent = { path = "../cobalt-agent" }
 cobalt-api = { path = "../cobalt-api" }
 cobalt-auth = { path = "../cobalt-auth" }
 cobalt-lsp = { path = "../cobalt-lsp" }
+cobalt-proctor = { path = "../cobalt-proctor" }
 cobalt-protocol = { path = "../cobalt-protocol" }
 cobalt-provenance = { path = "../cobalt-provenance" }
 cobalt-ui = { path = "../cobalt-ui" }

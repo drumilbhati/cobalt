@@ -14,7 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cobalt_protocol::{
-    ArchiveBundleKind, AuthSession, OAuthProvider, SavedWorkspaceSummary, TopicDefinition,
+    ArchiveBundleKind, AuthSession, OAuthProvider, ProctorConsentRecord, ProctorPermissionStatus,
+    SavedWorkspaceSummary, TopicDefinition,
 };
 use gpui_kit::*;
 use uuid::Uuid;
@@ -39,6 +40,19 @@ pub trait AuthHandler: Send + Sync + 'static {
 /// Callback bridge for listing local CLIs, scaffolding topic workspaces, and opening MinIO archives.
 pub trait CatalogHandler: Send + Sync + 'static {
     fn list_available_clis(&self) -> Vec<TerminalCliOption>;
+
+    fn proctor_permission_status(&self) -> ProctorPermissionStatus {
+        ProctorPermissionStatus {
+            screen_recording_granted: true,
+            can_prompt: false,
+            platform_note: "Proctoring ready.".to_string(),
+        }
+    }
+
+    fn request_proctor_permission(&self) -> ProctorPermissionStatus {
+        self.proctor_permission_status()
+    }
+
     fn start_topic_scaffold(
         &self,
         access_token: &str,
@@ -46,6 +60,7 @@ pub trait CatalogHandler: Send + Sync + 'static {
         language: String,
         difficulty: String,
         generator_cli_id: String,
+        proctor_consent: Option<ProctorConsentRecord>,
     ) -> Result<WorkspaceViewModel, String>;
     fn list_saved_workspaces(
         &self,
@@ -56,6 +71,7 @@ pub trait CatalogHandler: Send + Sync + 'static {
         access_token: &str,
         workspace_id: Uuid,
         kind: ArchiveBundleKind,
+        proctor_consent: Option<ProctorConsentRecord>,
     ) -> Result<WorkspaceViewModel, String>;
 }
 
@@ -253,6 +269,20 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
     ) -> Result<String, String> {
         Err("Archive handler not configured".to_string())
     }
+
+    fn poll_proctor(&self, _access_token: &str, _workspace_id: &str) -> ProctorTickDto {
+        ProctorTickDto::default()
+    }
+}
+
+/// Live proctoring telemetry summary returned to `WorkspaceView` on each poll tick.
+#[derive(Debug, Clone, Default)]
+pub struct ProctorTickDto {
+    pub enabled: bool,
+    pub display_count: u32,
+    pub anomaly_count: usize,
+    pub latest_warning: Option<String>,
+    pub status_label: String,
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
@@ -271,6 +301,8 @@ pub struct WorkspaceViewModel {
     pub scaffolding: bool,
     pub preferred_cli_id: String,
     pub scaffold_trigger_command: Option<String>,
+    pub proctor_enabled: bool,
+    pub proctor_summary: String,
 }
 
 /// Root screen router switching cleanly across `AuthView` -> `CatalogView` -> `WorkspaceView`.

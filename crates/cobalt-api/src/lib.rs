@@ -3,8 +3,9 @@
 use anyhow::{bail, Context, Result};
 use cobalt_protocol::{
     ArchiveBundleKind, ArchiveBundleResponse, AssessmentSession, CreateSessionRequest,
-    ProblemSummary, SaveSolutionArchiveRequest, SaveStarterArchiveRequest, SavedWorkspaceSummary,
-    SessionBundleResponse,
+    ProblemSummary, ProctorBatchRequest, ProctorSessionReport, ProctorSnapshotSummary,
+    ProctorSnapshotUploadRequest, SaveSolutionArchiveRequest, SaveStarterArchiveRequest,
+    SavedWorkspaceSummary, SessionBundleResponse,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -230,6 +231,72 @@ impl ControlPlaneClient {
         }
 
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Uploads a batch of proctoring metadata samples and anomalies (`POST /v1/proctor/events`).
+    pub async fn upload_proctor_events(
+        &self,
+        access_token: &str,
+        body: &ProctorBatchRequest,
+    ) -> Result<()> {
+        let url = format!("{}/v1/proctor/events", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+        Ok(())
+    }
+
+    /// Uploads a low-FPS proctoring screenshot (`POST /v1/proctor/snapshots`).
+    pub async fn upload_proctor_snapshot(
+        &self,
+        access_token: &str,
+        body: &ProctorSnapshotUploadRequest,
+    ) -> Result<ProctorSnapshotSummary> {
+        let url = format!("{}/v1/proctor/snapshots", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+        resp.json::<ProctorSnapshotSummary>()
+            .await
+            .context("failed parsing ProctorSnapshotSummary")
+    }
+
+    /// Fetches the proctoring timeline & presigned snapshots (`GET /v1/proctor/{workspace_id}`).
+    pub async fn get_proctor_report(
+        &self,
+        access_token: &str,
+        workspace_id: Uuid,
+    ) -> Result<ProctorSessionReport> {
+        let url = format!("{}/v1/proctor/{workspace_id}", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+        resp.json::<ProctorSessionReport>()
+            .await
+            .context("failed parsing ProctorSessionReport")
     }
 }
 
