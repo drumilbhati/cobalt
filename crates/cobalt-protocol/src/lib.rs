@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub mod topics;
-pub use topics::{default_topics, TopicDefinition, SUPPORTED_DIFFICULTIES, SUPPORTED_LANGUAGES};
+pub use topics::{
+    default_topics, CustomProblemSpec, TopicDefinition, CUSTOM_DOMAINS, CUSTOM_FAILURE_MODES,
+    CUSTOM_FOCUS_AREAS, CUSTOM_REPO_SHAPES, CUSTOM_TIME_LIMITS, SUPPORTED_DIFFICULTIES,
+    SUPPORTED_LANGUAGES,
+};
 
 /// Problem archetypes supported by Cobalt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

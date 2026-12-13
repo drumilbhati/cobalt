@@ -20,6 +20,14 @@ const DEFAULT_SCROLLBACK_LEN: usize = 2000;
 
 pub const SCAFFOLD_TRIGGER_LINE: &str = "Read .cobalt-scaffold.md in this directory and scaffold the starter repository now. Create PROBLEM.md, cobalt.problem.toml, starter source files, and failing public tests without implementing the solution.";
 
+pub struct CustomPromptDetails<'a> {
+    pub domain: &'a str,
+    pub repo_shape: &'a str,
+    pub failure_mode: &'a str,
+    pub focus_areas: &'a [String],
+    pub scenario_details: &'a str,
+}
+
 pub struct ScaffoldPromptSpec<'a> {
     pub topic_slug: &'a str,
     pub topic_title: &'a str,
@@ -29,6 +37,7 @@ pub struct ScaffoldPromptSpec<'a> {
     pub language: &'a str,
     pub difficulty: &'a str,
     pub time_limit_minutes: u32,
+    pub custom: Option<CustomPromptDetails<'a>>,
 }
 
 /// Builds a structured `.cobalt-scaffold.md` instruction file for the candidate's
@@ -43,7 +52,40 @@ pub fn build_scaffold_prompt(spec: &ScaffoldPromptSpec<'_>) -> String {
         language,
         difficulty,
         time_limit_minutes,
-    } = *spec;
+        custom,
+    } = spec;
+
+    let custom_section = if let Some(details) = custom {
+        let focus_bullets = if details.focus_areas.is_empty() {
+            "- Follow idiomatic engineering standards and test key boundary cases.".to_string()
+        } else {
+            details
+                .focus_areas
+                .iter()
+                .map(|area| format!("- {area}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let extra_req = if details.scenario_details.trim().is_empty() {
+            "Infer concrete domain entities, realistic public API signatures, and subtle failure conditions matching the target domain and failure mode.".to_string()
+        } else {
+            details.scenario_details.trim().to_string()
+        };
+        format!(
+            "\n## Concrete Custom Problem Specification\n\
+             - **Target Domain / Subsystem:** {}\n\
+             - **Repository Structure & Scale:** {}\n\
+             - **Primary Bug / Gap to Embed in Starter:** {}\n\n\
+             ### Required Invariants & Test Focus\n\
+             {focus_bullets}\n\n\
+             ### Scenario, Entities & Explicit Constraints\n\
+             {extra_req}\n",
+            details.domain, details.repo_shape, details.failure_mode,
+        )
+    } else {
+        String::new()
+    };
+
     format!(
         r#"# Cobalt Problem Scaffolding Instructions
 
@@ -58,7 +100,7 @@ You are scaffolding a realistic, repo-scale engineering assessment inside the cu
 - **Difficulty:** `{difficulty}`
 - **Suggested Time Limit:** {time_limit_minutes} minutes
 - **Scope:** {topic_summary}
-
+{custom_section}
 ## Strict Rules (DO NOT SPOIL)
 1. Generate **ONLY the starter repository and public tests**.
 2. **Do NOT implement the solution or fix the bug yourself.**
@@ -68,9 +110,9 @@ You are scaffolding a realistic, repo-scale engineering assessment inside the cu
 ## Required Files
 1. `PROBLEM.md`:
    - `# {topic_title}`
-   - `## Context`: Realistic production system background matching the topic.
-   - `## Task`: Concrete numbered engineering requirements and edge cases.
-   - `## Constraints`: Performance, concurrency, API backward-compatibility, and command to run public tests.
+   - `## Context`: Realistic production system background matching the topic and target domain.
+   - `## Task`: Concrete numbered engineering requirements, preserved public API contracts, and edge cases.
+   - `## Constraints`: Performance, concurrency, API backward-compatibility, and exact command to run public tests.
 2. `cobalt.problem.toml` (TOML manifest):
    ```toml
    id = "{topic_slug}"
@@ -81,8 +123,8 @@ You are scaffolding a realistic, repo-scale engineering assessment inside the cu
    time_limit_minutes = {time_limit_minutes}
    public_test_command = [...] # e.g. ["cargo", "test"] or ["pytest", "-q"] or ["go", "test", "./..."] or ["npm", "test"]
    ```
-3. Language project manifest & starter code (`src/...`) with realistic multi-module structure and an intentional bug/gap aligned with `{topic_title}` and `{difficulty}` difficulty.
-4. Public tests (`tests/...` or idiomatic language test files) verifying correctness and key edge cases, runnable via `public_test_command`.
+3. Language project manifest & starter code (`src/...`) matching the repository structure above, with realistic multi-module separation and an intentional bug/gap aligned with `{topic_title}` and `{difficulty}` difficulty.
+4. Public tests (`tests/...` or idiomatic language test files) verifying correctness, invariants, and key edge cases, runnable via `public_test_command`.
 
 After creating all files, run the public test command once to confirm the project compiles and the starter tests fail as intended, then stop immediately.
 "#

@@ -96,10 +96,14 @@ impl ProblemWorkspace {
             public_test_command: default_public_test_command(&normalized_lang),
         };
 
+        let brief_markdown = format!(
+            "# {title}\n\n_Scaffolding starter repository in `{normalized_lang}`..._\n\nThis **Spec** pane will automatically display `PROBLEM.md` once it is generated."
+        );
+
         Ok(Self {
             root,
             manifest,
-            brief_markdown: scaffold_prompt_markdown.to_string(),
+            brief_markdown,
             base_commit: "scaffolding".to_string(),
         })
     }
@@ -143,6 +147,18 @@ impl ProblemWorkspace {
 
     pub fn brief_markdown(&self) -> &str {
         &self.brief_markdown
+    }
+
+    /// Re-reads `PROBLEM.md` from disk and updates `brief_markdown` if it exists
+    /// and differs from the cached copy.
+    pub fn reload_brief_if_changed(&mut self) -> Option<String> {
+        let brief_path = self.root.join("PROBLEM.md");
+        let on_disk = std::fs::read_to_string(&brief_path).ok()?;
+        if on_disk.trim().is_empty() || on_disk == self.brief_markdown {
+            return None;
+        }
+        self.brief_markdown = on_disk.clone();
+        Some(on_disk)
     }
 
     pub fn base_commit(&self) -> &str {

@@ -511,6 +511,9 @@ impl WorkspaceView {
         if let Some(buf) = self.buffers.get_mut(rel_path) {
             buf.dirty = false;
         }
+        if rel_path == "PROBLEM.md" {
+            self.model.brief_markdown = content.clone();
+        }
         self.workspace_handler
             .lsp_change_document(&self.model.workspace_id, rel_path, &content);
         self.schedule_diff_refresh(cx);
@@ -571,6 +574,12 @@ impl WorkspaceView {
                     if let Some(summary) = disk_changes.provenance_summary {
                         if this.model.provenance_summary != summary {
                             this.model.provenance_summary = summary;
+                            changed = true;
+                        }
+                    }
+                    if let Some(new_brief) = disk_changes.updated_brief_markdown {
+                        if this.model.brief_markdown != new_brief {
+                            this.model.brief_markdown = new_brief;
                             changed = true;
                         }
                     }

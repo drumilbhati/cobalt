@@ -16,8 +16,8 @@ use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use cobalt_agent::pty::{
-    build_scaffold_prompt, PtyManager, ScaffoldPromptSpec, TerminalColor, TerminalSnapshot,
-    SCAFFOLD_TRIGGER_LINE,
+    build_scaffold_prompt, CustomPromptDetails, PtyManager, ScaffoldPromptSpec, TerminalColor,
+    TerminalSnapshot, SCAFFOLD_TRIGGER_LINE,
 };
 use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
@@ -175,6 +175,14 @@ impl CatalogHandler for AppCatalogHandler {
         let workspace_dir = default_workspace_cache_root().join(workspace_uuid.to_string());
         let archetype_str = archetype_str(topic.archetype);
 
+        let custom = topic.custom_spec.as_ref().map(|spec| CustomPromptDetails {
+            domain: &spec.domain,
+            repo_shape: &spec.repo_shape,
+            failure_mode: &spec.failure_mode,
+            focus_areas: &spec.focus_areas,
+            scenario_details: &spec.scenario_details,
+        });
+
         let prompt_md = build_scaffold_prompt(&ScaffoldPromptSpec {
             topic_slug: &topic.slug,
             topic_title: &topic.title,
@@ -184,6 +192,7 @@ impl CatalogHandler for AppCatalogHandler {
             language: &language,
             difficulty: &difficulty,
             time_limit_minutes: topic.default_time_limit_minutes,
+            custom,
         });
 
         let workspace = ProblemWorkspace::open_scaffolding(
@@ -197,7 +206,7 @@ impl CatalogHandler for AppCatalogHandler {
         )
         .map_err(|e| format!("{e:#}"))?;
 
-        let mut model = build_workspace_view_model(
+        let model = build_workspace_view_model(
             workspace_uuid,
             &workspace,
             true,
@@ -205,7 +214,6 @@ impl CatalogHandler for AppCatalogHandler {
             Some(SCAFFOLD_TRIGGER_LINE.to_string()),
         )
         .map_err(|e| format!("{e:#}"))?;
-        model.brief_markdown = prompt_md;
 
         self.lsp
             .register_workspace(&model.workspace_id, workspace.root());
@@ -666,11 +674,21 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             None
         };
 
+        let updated_brief_markdown = if entry.scaffolding
+            || changes.tree_changed
+            || changes.changed_files.iter().any(|p| p == "PROBLEM.md")
+        {
+            entry.workspace.reload_brief_if_changed()
+        } else {
+            None
+        };
+
         let provenance_summary = Some(entry.provenance.summary(entry.workspace.base_commit()));
         WorkspaceChangesDto {
             changed_files: changes.changed_files,
             updated_file_list,
             provenance_summary,
+            updated_brief_markdown,
         }
     }
 

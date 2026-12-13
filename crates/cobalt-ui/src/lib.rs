@@ -136,6 +136,7 @@ pub struct WorkspaceChangesDto {
     pub changed_files: Vec<String>,
     pub updated_file_list: Option<Vec<String>>,
     pub provenance_summary: Option<String>,
+    pub updated_brief_markdown: Option<String>,
 }
 
 /// Callback bridge for reading/writing workspace files, refreshing diffs, running tests, LSP, and embedded terminal.

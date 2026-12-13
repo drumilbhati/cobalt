@@ -9,15 +9,18 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cobalt_protocol::{
-    default_topics, ArchiveBundleKind, AuthSession, ProblemArchetype, SavedWorkspaceSummary,
-    SessionMode, TopicDefinition, SUPPORTED_DIFFICULTIES, SUPPORTED_LANGUAGES,
+    default_topics, ArchiveBundleKind, AuthSession, CustomProblemSpec, ProblemArchetype,
+    SavedWorkspaceSummary, SessionMode, TopicDefinition, CUSTOM_DOMAINS, CUSTOM_FAILURE_MODES,
+    CUSTOM_FOCUS_AREAS, CUSTOM_REPO_SHAPES, CUSTOM_TIME_LIMITS, SUPPORTED_DIFFICULTIES,
+    SUPPORTED_LANGUAGES,
 };
 use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
+    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     tab::{Tab, TabBar},
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,6 +40,46 @@ enum CatalogTab {
     Archive,
 }
 
+#[derive(Clone, Debug)]
+struct SelectOption<V: Clone + PartialEq> {
+    label: SharedString,
+    value: V,
+}
+
+impl<V: Clone + PartialEq> SelectOption<V> {
+    fn new(label: impl Into<SharedString>, value: V) -> Self {
+        Self {
+            label: label.into(),
+            value,
+        }
+    }
+}
+
+impl<V: Clone + PartialEq> SelectItem for SelectOption<V> {
+    type Value = V;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+const ARCHETYPE_OPTIONS: &[(&str, ProblemArchetype)] = &[
+    ("Concurrency & Locking", ProblemArchetype::Concurrency),
+    ("Idempotency & Retries", ProblemArchetype::Idempotency),
+    (
+        "Performance & Latency",
+        ProblemArchetype::PerformanceRegression,
+    ),
+    (
+        "API Contract Extension",
+        ProblemArchetype::ContractExtension,
+    ),
+];
+
 pub struct CatalogView {
     catalog_handler: Arc<dyn CatalogHandler>,
     session: Option<AuthSession>,
@@ -44,12 +87,22 @@ pub struct CatalogView {
     topics: Vec<TopicDefinition>,
     categories: Vec<String>,
     selected_category: String,
-    selected_language: String,
-    selected_difficulty: String,
+    language_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    difficulty_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    cli_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    custom_builder_open: bool,
+    custom_title_input: Entity<InputState>,
+    custom_scenario_input: Entity<TextareaState>,
+    archetype_select: Entity<SelectState<SearchableVec<SelectOption<ProblemArchetype>>>>,
+    domain_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    repo_shape_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    time_select: Entity<SelectState<SearchableVec<SelectOption<u32>>>>,
+    failure_mode_select: Entity<SelectState<SearchableVec<SelectOption<String>>>>,
+    selected_focus_areas: Vec<String>,
     available_clis: Vec<TerminalCliOption>,
-    selected_cli_id: String,
     topic_filter_input: Entity<InputState>,
-    _filter_sub: Subscription,
+    _subscriptions: Vec<Subscription>,
+    scroll_handle: ScrollHandle,
     saved_workspaces: Vec<SavedWorkspaceSummary>,
     loading_archive: bool,
     busy_label: Option<String>,
@@ -57,6 +110,23 @@ pub struct CatalogView {
     _task: Option<Task<()>>,
     on_open_workspace: OpenWorkspaceCallback,
     on_sign_out: SignOutCallback,
+}
+
+fn new_select_state<V: Clone + PartialEq + 'static>(
+    options: Vec<SelectOption<V>>,
+    initial_idx: usize,
+    searchable: bool,
+    window: &mut Window,
+    cx: &mut Context<CatalogView>,
+) -> Entity<SelectState<SearchableVec<SelectOption<V>>>> {
+    let idx = if options.is_empty() {
+        None
+    } else {
+        Some(IndexPath::new(initial_idx.min(options.len() - 1)))
+    };
+    cx.new(|cx| {
+        SelectState::new(SearchableVec::new(options), idx, window, cx).searchable(searchable)
+    })
 }
 
 impl CatalogView {
@@ -77,22 +147,94 @@ impl CatalogView {
         }
 
         let available_clis = catalog_handler.list_available_clis();
-        let selected_cli_id = available_clis
+        let default_cli_idx = available_clis
             .iter()
-            .find(|c| c.id != "shell")
-            .or_else(|| available_clis.first())
-            .map(|c| c.id.clone())
-            .unwrap_or_else(|| "shell".to_string());
+            .position(|c| c.id != "shell")
+            .unwrap_or(0);
 
         let topic_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search topics or filter by keyword...")
+        });
+        let custom_title_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search topics or type any custom engineering topic...")
+                .placeholder("Problem title (e.g. Idempotent Webhook Retry Pipeline)")
         });
-        let filter_sub = cx.subscribe(&topic_filter_input, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
+        let custom_scenario_input = cx.new(|cx| {
+            TextareaState::new(window, cx).placeholder(
+                "Describe concrete entities, public API signatures to preserve, concurrency/scale constraints, and edge cases...",
+            )
         });
+
+        let language_options: Vec<_> = SUPPORTED_LANGUAGES
+            .iter()
+            .map(|l| SelectOption::new(*l, (*l).to_string()))
+            .collect();
+        let difficulty_options: Vec<_> = SUPPORTED_DIFFICULTIES
+            .iter()
+            .map(|d| SelectOption::new(*d, (*d).to_string()))
+            .collect();
+        let cli_options: Vec<_> = available_clis
+            .iter()
+            .map(|c| SelectOption::new(c.label.clone(), c.id.clone()))
+            .collect();
+        let archetype_options: Vec<_> = ARCHETYPE_OPTIONS
+            .iter()
+            .map(|(label, arch)| SelectOption::new(*label, *arch))
+            .collect();
+        let domain_options: Vec<_> = CUSTOM_DOMAINS
+            .iter()
+            .map(|d| SelectOption::new(*d, (*d).to_string()))
+            .collect();
+        let repo_shape_options: Vec<_> = CUSTOM_REPO_SHAPES
+            .iter()
+            .map(|s| SelectOption::new(*s, (*s).to_string()))
+            .collect();
+        let time_options: Vec<_> = CUSTOM_TIME_LIMITS
+            .iter()
+            .map(|mins| SelectOption::new(format!("{mins} min"), *mins))
+            .collect();
+        let failure_mode_options: Vec<_> = CUSTOM_FAILURE_MODES
+            .iter()
+            .map(|m| SelectOption::new(*m, (*m).to_string()))
+            .collect();
+
+        let language_select = new_select_state(language_options, 0, true, window, cx);
+        let difficulty_select = new_select_state(difficulty_options, 1, false, window, cx);
+        let cli_select = new_select_state(cli_options, default_cli_idx, false, window, cx);
+        let archetype_select = new_select_state(archetype_options, 0, false, window, cx);
+        let domain_select = new_select_state(domain_options, 0, true, window, cx);
+        let repo_shape_select = new_select_state(repo_shape_options, 0, false, window, cx);
+        let time_select = new_select_state(time_options, 1, false, window, cx);
+        let failure_mode_select = new_select_state(failure_mode_options, 0, false, window, cx);
+
+        let subscriptions = vec![
+            cx.subscribe(&topic_filter_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&custom_title_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&language_select, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
+            cx.subscribe(&difficulty_select, |_, _, _: &SelectEvent<_>, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(&cli_select, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
+            cx.subscribe(&archetype_select, |_, _, _: &SelectEvent<_>, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(&domain_select, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
+            cx.subscribe(&repo_shape_select, |_, _, _: &SelectEvent<_>, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(&time_select, |_, _, _: &SelectEvent<_>, cx| cx.notify()),
+            cx.subscribe(&failure_mode_select, |_, _, _: &SelectEvent<_>, cx| {
+                cx.notify()
+            }),
+        ];
 
         let mut view = Self {
             catalog_handler,
@@ -101,12 +243,25 @@ impl CatalogView {
             topics,
             categories,
             selected_category: "All".to_string(),
-            selected_language: "rust".to_string(),
-            selected_difficulty: "medium".to_string(),
+            language_select,
+            difficulty_select,
+            cli_select,
+            custom_builder_open: false,
+            custom_title_input,
+            custom_scenario_input,
+            archetype_select,
+            domain_select,
+            repo_shape_select,
+            time_select,
+            failure_mode_select,
+            selected_focus_areas: vec![
+                CUSTOM_FOCUS_AREAS[0].to_string(),
+                CUSTOM_FOCUS_AREAS[1].to_string(),
+            ],
             available_clis,
-            selected_cli_id,
             topic_filter_input,
-            _filter_sub: filter_sub,
+            _subscriptions: subscriptions,
+            scroll_handle: ScrollHandle::new(),
             saved_workspaces: Vec::new(),
             loading_archive: false,
             busy_label: None,
@@ -119,6 +274,189 @@ impl CatalogView {
             view.refresh_archive(session, cx);
         }
         view
+    }
+
+    fn selected_language(&self, cx: &App) -> String {
+        self.language_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| "rust".to_string())
+    }
+
+    fn selected_difficulty(&self, cx: &App) -> String {
+        self.difficulty_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| "medium".to_string())
+    }
+
+    fn selected_cli_id(&self, cx: &App) -> String {
+        self.cli_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| {
+                self.available_clis
+                    .first()
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| "shell".to_string())
+            })
+    }
+
+    fn selected_archetype(&self, cx: &App) -> ProblemArchetype {
+        self.archetype_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(ProblemArchetype::Concurrency)
+    }
+
+    fn selected_domain(&self, cx: &App) -> String {
+        self.domain_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| CUSTOM_DOMAINS[0].to_string())
+    }
+
+    fn selected_repo_shape(&self, cx: &App) -> String {
+        self.repo_shape_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| CUSTOM_REPO_SHAPES[0].to_string())
+    }
+
+    fn selected_time_minutes(&self, cx: &App) -> u32 {
+        self.time_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(45)
+    }
+
+    fn selected_failure_mode(&self, cx: &App) -> String {
+        self.failure_mode_select
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_else(|| CUSTOM_FAILURE_MODES[0].to_string())
+    }
+
+    fn build_custom_topic(&self, cx: &App) -> Option<TopicDefinition> {
+        let builder_title = self.custom_title_input.read(cx).value().trim().to_string();
+        let fallback_title = self.topic_filter_input.read(cx).value().trim().to_string();
+        let title = if !builder_title.is_empty() {
+            builder_title
+        } else if !fallback_title.is_empty() {
+            fallback_title
+        } else {
+            return None;
+        };
+
+        let archetype = self.selected_archetype(cx);
+        let time_limit = self.selected_time_minutes(cx);
+        let spec = CustomProblemSpec {
+            domain: self.selected_domain(cx),
+            repo_shape: self.selected_repo_shape(cx),
+            failure_mode: self.selected_failure_mode(cx),
+            focus_areas: self.selected_focus_areas.clone(),
+            scenario_details: self
+                .custom_scenario_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+        };
+        Some(TopicDefinition::custom_with_spec(
+            title, archetype, time_limit, spec,
+        ))
+    }
+
+    fn reset_custom_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.custom_title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.custom_scenario_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.archetype_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx)
+        });
+        self.domain_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx)
+        });
+        self.repo_shape_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx)
+        });
+        self.time_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(1)), window, cx)
+        });
+        self.failure_mode_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx)
+        });
+        self.selected_focus_areas = vec![
+            CUSTOM_FOCUS_AREAS[0].to_string(),
+            CUSTOM_FOCUS_AREAS[1].to_string(),
+        ];
+        cx.notify();
+    }
+
+    fn prefill_from_topic(
+        &mut self,
+        topic: &TopicDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.custom_title_input.update(cx, |s, cx| {
+            s.set_value(topic.title.clone(), window, cx);
+        });
+        self.custom_scenario_input.update(cx, |s, cx| {
+            s.set_value(topic.summary.clone(), window, cx);
+        });
+        let arch_idx = ARCHETYPE_OPTIONS
+            .iter()
+            .position(|(_, a)| *a == topic.archetype)
+            .unwrap_or(0);
+        self.archetype_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(arch_idx)), window, cx);
+        });
+        let fail_idx = match topic.archetype {
+            ProblemArchetype::Concurrency => 0,
+            ProblemArchetype::Idempotency => 1,
+            ProblemArchetype::PerformanceRegression => 2,
+            ProblemArchetype::ContractExtension => 3,
+        };
+        self.failure_mode_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(fail_idx)), window, cx);
+        });
+        let domain_idx = CUSTOM_DOMAINS
+            .iter()
+            .position(|d| {
+                d.to_ascii_lowercase().contains(
+                    topic
+                        .category
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                )
+            })
+            .unwrap_or(CUSTOM_DOMAINS.len() - 1);
+        self.domain_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(domain_idx)), window, cx);
+        });
+        let time_idx = CUSTOM_TIME_LIMITS
+            .iter()
+            .position(|m| *m == topic.default_time_limit_minutes)
+            .unwrap_or(1);
+        self.time_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::new(time_idx)), window, cx);
+        });
+        self.custom_builder_open = true;
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+        cx.notify();
     }
 
     pub fn set_session_and_refresh(
@@ -180,9 +518,9 @@ impl CatalogView {
 
         let handler = self.catalog_handler.clone();
         let token = session.access_token;
-        let language = self.selected_language.clone();
-        let difficulty = self.selected_difficulty.clone();
-        let cli_id = self.selected_cli_id.clone();
+        let language = self.selected_language(cx);
+        let difficulty = self.selected_difficulty(cx);
+        let cli_id = self.selected_cli_id(cx);
 
         self._task = Some(cx.spawn_in(window, async move |this, window| {
             let result = window
@@ -391,6 +729,12 @@ impl CatalogView {
             .hover(colors::accent_tint())
             .active(colors::accent_tint());
 
+        let secondary_btn = ButtonCustomVariant::new(cx)
+            .color(colors::bg_elevated())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
+
         let query_raw = self.topic_filter_input.read(cx).value().to_string();
         let query_norm = query_raw.trim().to_ascii_lowercase();
         let busy = self.busy_label.is_some();
@@ -411,7 +755,38 @@ impl CatalogView {
             .collect();
 
         let categories = self.categories.clone();
-        let clis = self.available_clis.clone();
+        let builder_label = if self.custom_builder_open {
+            "Custom Builder ▴"
+        } else {
+            "Custom Builder ▾"
+        };
+
+        let builder_toggle = Button::new("toggle-custom-builder")
+            .small()
+            .rounded(radius::SM)
+            .border_1()
+            .border_color(if self.custom_builder_open {
+                colors::accent()
+            } else {
+                colors::border_subtle()
+            })
+            .disabled(busy)
+            .label(builder_label)
+            .on_click(cx.listener(|this, _, window, cx| {
+                let opening = !this.custom_builder_open;
+                if opening {
+                    let existing_custom_title =
+                        this.custom_title_input.read(cx).value().trim().to_string();
+                    let search_q = this.topic_filter_input.read(cx).value().trim().to_string();
+                    if existing_custom_title.is_empty() && !search_q.is_empty() {
+                        this.custom_title_input.update(cx, |s, cx| {
+                            s.set_value(search_q, window, cx);
+                        });
+                    }
+                }
+                this.custom_builder_open = opening;
+                cx.notify();
+            }));
 
         div()
             .v_flex()
@@ -420,7 +795,7 @@ impl CatalogView {
             .mx_auto()
             .gap(space::S3)
             .child(
-                // Generation controls panel (Language, Difficulty, Local AI CLI, Search + Custom)
+                // Compact generation controls bar with Search + Select dropdowns + Custom Builder toggle
                 div()
                     .v_flex()
                     .w_full()
@@ -436,140 +811,46 @@ impl CatalogView {
                             .w_full()
                             .gap(space::S2)
                             .items_center()
+                            .flex_wrap()
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(220.))
                                     .child(Input::new(&self.topic_filter_input).small()),
                             )
                             .child(
-                                Button::new("scaffold-custom-topic")
-                                    .small()
-                                    .primary()
-                                    .rounded(radius::SM)
-                                    .disabled(busy || query_raw.trim().is_empty())
-                                    .label("Scaffold Custom")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let custom_name =
-                                            this.topic_filter_input.read(cx).value().trim().to_string();
-                                        if !custom_name.is_empty() {
-                                            let topic = TopicDefinition::custom(
-                                                custom_name,
-                                                ProblemArchetype::ContractExtension,
-                                            );
-                                            this.handle_scaffold_topic(topic, window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap(space::S2)
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(type_scale::META)
-                                    .text_color(colors::text_muted())
-                                    .child("LANG"),
+                                div().w(px(142.)).child(
+                                    Select::new(&self.language_select)
+                                        .small()
+                                        .title_prefix("Lang: ")
+                                        .disabled(busy),
+                                ),
                             )
-                            .children(SUPPORTED_LANGUAGES.iter().map(|lang| {
-                                let is_sel = *lang == self.selected_language;
-                                let val = (*lang).to_string();
-                                let btn = Button::new(SharedString::from(format!("pick-lang-{lang}")))
-                                    .xsmall()
-                                    .rounded(radius::SM)
-                                    .disabled(busy)
-                                    .label(*lang)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_language = val.clone();
-                                        cx.notify();
-                                    }));
-                                if is_sel {
-                                    btn.custom(active_chip)
-                                } else {
-                                    btn.ghost()
-                                }
-                            })),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap(space::S4)
-                            .items_center()
-                            .flex_wrap()
                             .child(
-                                div()
-                                    .h_flex()
-                                    .gap(space::S1)
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(type_scale::META)
-                                            .text_color(colors::text_muted())
-                                            .child("LEVEL"),
-                                    )
-                                    .children(SUPPORTED_DIFFICULTIES.iter().map(|diff| {
-                                        let is_sel = *diff == self.selected_difficulty;
-                                        let val = (*diff).to_string();
-                                        let btn = Button::new(SharedString::from(format!(
-                                            "pick-diff-{diff}"
-                                        )))
-                                        .xsmall()
-                                        .rounded(radius::SM)
-                                        .disabled(busy)
-                                        .label(*diff)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_difficulty = val.clone();
-                                            cx.notify();
-                                        }));
-                                        if is_sel {
-                                            btn.custom(active_chip)
-                                        } else {
-                                            btn.ghost()
-                                        }
-                                    })),
+                                div().w(px(124.)).child(
+                                    Select::new(&self.difficulty_select)
+                                        .small()
+                                        .title_prefix("Lvl: ")
+                                        .disabled(busy),
+                                ),
                             )
-                            .child(vertical_divider(12.))
                             .child(
-                                div()
-                                    .h_flex()
-                                    .gap(space::S1)
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(type_scale::META)
-                                            .text_color(colors::text_muted())
-                                            .child("GENERATOR CLI"),
-                                    )
-                                    .children(clis.into_iter().map(|cli| {
-                                        let is_sel = cli.id == self.selected_cli_id;
-                                        let id_val = cli.id.clone();
-                                        let btn = Button::new(SharedString::from(format!(
-                                            "pick-cli-{}",
-                                            cli.id
-                                        )))
-                                        .xsmall()
-                                        .rounded(radius::SM)
-                                        .disabled(busy)
-                                        .label(cli.label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_cli_id = id_val.clone();
-                                            cx.notify();
-                                        }));
-                                        if is_sel {
-                                            btn.custom(active_chip)
-                                        } else {
-                                            btn.ghost()
-                                        }
-                                    })),
-                            ),
-                    ),
+                                div().w(px(186.)).child(
+                                    Select::new(&self.cli_select)
+                                        .small()
+                                        .title_prefix("CLI: ")
+                                        .disabled(busy),
+                                ),
+                            )
+                            .child(if self.custom_builder_open {
+                                builder_toggle.custom(active_chip)
+                            } else {
+                                builder_toggle.custom(secondary_btn)
+                            }),
+                    )
+                    .when(self.custom_builder_open, |panel| {
+                        panel.child(self.render_custom_builder_dropdown(busy, cx))
+                    }),
             )
             .child(
                 // Category filter row
@@ -608,15 +889,319 @@ impl CatalogView {
                     .when(filtered_topics.is_empty(), |el| {
                         el.child(
                             div()
+                                .h_flex()
+                                .justify_between()
+                                .items_center()
                                 .p(space::S4)
-                                .text_size(type_scale::BODY)
-                                .text_color(colors::text_secondary())
-                                .child("No matching built-in topics. Click `Scaffold Custom` above to generate this custom topic directly."),
+                                .gap(space::S3)
+                                .child(
+                                    div()
+                                        .text_size(type_scale::BODY)
+                                        .text_color(colors::text_secondary())
+                                        .child("No matching built-in topics. Open `Custom Builder` to craft a concrete problem spec."),
+                                )
+                                .child(
+                                    Button::new("open-builder-empty-state")
+                                        .small()
+                                        .primary()
+                                        .rounded(radius::SM)
+                                        .disabled(busy)
+                                        .label("Configure Custom Problem")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let q = this
+                                                .topic_filter_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if !q.is_empty() {
+                                                this.custom_title_input.update(cx, |s, cx| {
+                                                    s.set_value(q, window, cx);
+                                                });
+                                            }
+                                            this.custom_builder_open = true;
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     })
                     .children(filtered_topics.into_iter().enumerate().map(|(ix, topic)| {
                         self.render_topic_row(topic, ix == 0, busy, cx)
                     })),
+            )
+    }
+
+    fn render_custom_builder_dropdown(
+        &self,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_chip = ButtonCustomVariant::new(cx)
+            .color(colors::accent_tint())
+            .foreground(colors::text_primary())
+            .hover(colors::accent_tint())
+            .active(colors::accent_tint());
+
+        let has_title = !self.custom_title_input.read(cx).value().trim().is_empty()
+            || !self.topic_filter_input.read(cx).value().trim().is_empty();
+        let lang = self.selected_language(cx);
+        let diff = self.selected_difficulty(cx);
+        let domain = self.selected_domain(cx);
+        let time_mins = self.selected_time_minutes(cx);
+        let invariant_count = self.selected_focus_areas.len();
+        let arch_label = match self.selected_archetype(cx) {
+            ProblemArchetype::Concurrency => "concurrency",
+            ProblemArchetype::Idempotency => "idempotency",
+            ProblemArchetype::PerformanceRegression => "performance",
+            ProblemArchetype::ContractExtension => "contract",
+        };
+
+        div()
+            .v_flex()
+            .w_full()
+            .p(space::S3)
+            .gap(space::S3)
+            .rounded(radius::MD)
+            .bg(colors::bg_elevated())
+            .border_1()
+            .border_color(colors::border_focus())
+            .child(
+                div()
+                    .h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(space::S2)
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(type_scale::SECTION_HEADER)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::text_primary())
+                                    .child("Custom Problem Specification"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_secondary())
+                                    .child("Structured constraints injected directly into `.cobalt-scaffold.md` for higher-precision local AI problem generation."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(space::S1)
+                            .items_center()
+                            .child(
+                                Button::new("custom-builder-reset")
+                                    .xsmall()
+                                    .ghost()
+                                    .rounded(radius::SM)
+                                    .disabled(busy)
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_custom_builder(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("custom-builder-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .rounded(radius::SM)
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.custom_builder_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap(space::S1)
+                    .child(builder_field_label("PROBLEM TITLE", cx))
+                    .child(Input::new(&self.custom_title_input).small()),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .w_full()
+                    .gap(space::S2)
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(190.))
+                            .gap(space::S1)
+                            .child(builder_field_label("ARCHETYPE", cx))
+                            .child(
+                                Select::new(&self.archetype_select)
+                                    .small()
+                                    .w_full()
+                                    .disabled(busy),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(210.))
+                            .gap(space::S1)
+                            .child(builder_field_label("DOMAIN / SUBSYSTEM", cx))
+                            .child(
+                                Select::new(&self.domain_select)
+                                    .small()
+                                    .w_full()
+                                    .disabled(busy),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(230.))
+                            .gap(space::S1)
+                            .child(builder_field_label("REPO STRUCTURE", cx))
+                            .child(
+                                Select::new(&self.repo_shape_select)
+                                    .small()
+                                    .w_full()
+                                    .menu_width(px(360.))
+                                    .disabled(busy),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .w(px(110.))
+                            .gap(space::S1)
+                            .child(builder_field_label("TIME LIMIT", cx))
+                            .child(
+                                Select::new(&self.time_select)
+                                    .small()
+                                    .w_full()
+                                    .disabled(busy),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap(space::S1)
+                    .child(builder_field_label("PRIMARY FAILURE MODE / STARTER GAP", cx))
+                    .child(
+                        Select::new(&self.failure_mode_select)
+                            .small()
+                            .w_full()
+                            .disabled(busy),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap(space::S1)
+                    .child(builder_field_label(
+                        "INVARIANTS & TEST FOCUS (SELECT MULTIPLE)",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .gap(space::S1)
+                            .flex_wrap()
+                            .children(CUSTOM_FOCUS_AREAS.iter().enumerate().map(|(idx, area)| {
+                                let is_sel =
+                                    self.selected_focus_areas.iter().any(|a| a == area);
+                                let area_val = (*area).to_string();
+                                let label = if is_sel {
+                                    format!("✓ {area}")
+                                } else {
+                                    (*area).to_string()
+                                };
+                                let btn = Button::new(SharedString::from(format!(
+                                    "focus-area-{idx}"
+                                )))
+                                .xsmall()
+                                .rounded(radius::SM)
+                                .border_1()
+                                .border_color(if is_sel {
+                                    colors::accent()
+                                } else {
+                                    colors::border_subtle()
+                                })
+                                .disabled(busy)
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(pos) = this
+                                        .selected_focus_areas
+                                        .iter()
+                                        .position(|a| a == &area_val)
+                                    {
+                                        this.selected_focus_areas.remove(pos);
+                                    } else {
+                                        this.selected_focus_areas.push(area_val.clone());
+                                    }
+                                    cx.notify();
+                                }));
+                                if is_sel {
+                                    btn.custom(active_chip)
+                                } else {
+                                    btn.ghost()
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap(space::S1)
+                    .child(builder_field_label(
+                        "SCENARIO, ENTITIES, SIGNATURES & EDGE CASES",
+                        cx,
+                    ))
+                    .child(Textarea::new(&self.custom_scenario_input).small().h(px(84.))),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .w_full()
+                    .pt(space::S1)
+                    .justify_between()
+                    .items_center()
+                    .gap(space::S2)
+                    .border_t_1()
+                    .border_color(colors::border_subtle())
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_features(type_scale::tabular_nums())
+                            .text_size(type_scale::META)
+                            .text_color(colors::text_muted())
+                            .child(format!(
+                                "{domain} · {arch_label} · {invariant_count} invariants · {time_mins}m · {lang}/{diff}"
+                            )),
+                    )
+                    .child(
+                        Button::new("scaffold-custom-problem")
+                            .small()
+                            .primary()
+                            .rounded(radius::SM)
+                            .disabled(busy || !has_title)
+                            .label("Scaffold Custom Problem")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(topic) = this.build_custom_topic(cx) {
+                                    this.handle_scaffold_topic(topic, window, cx);
+                                }
+                            })),
+                    ),
             )
     }
 
@@ -634,8 +1219,16 @@ impl CatalogView {
             ProblemArchetype::ContractExtension => "contract",
         };
         let row_id = SharedString::from(format!("topic-row-{}", topic.slug));
+        let customize_id = SharedString::from(format!("customize-btn-{}", topic.slug));
         let btn_id = SharedString::from(format!("scaffold-btn-{}", topic.slug));
+        let topic_for_customize = topic.clone();
         let topic_for_click = topic.clone();
+
+        let secondary_btn = ButtonCustomVariant::new(cx)
+            .color(colors::bg_elevated())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
 
         div()
             .id(row_id)
@@ -689,15 +1282,35 @@ impl CatalogView {
                     ),
             )
             .child(
-                Button::new(btn_id)
-                    .small()
-                    .primary()
-                    .rounded(radius::SM)
-                    .disabled(busy)
-                    .label("Scaffold")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.handle_scaffold_topic(topic_for_click.clone(), window, cx);
-                    })),
+                div()
+                    .h_flex()
+                    .flex_shrink_0()
+                    .gap(space::S2)
+                    .items_center()
+                    .child(
+                        Button::new(customize_id)
+                            .small()
+                            .custom(secondary_btn)
+                            .rounded(radius::SM)
+                            .border_1()
+                            .border_color(colors::border_subtle())
+                            .disabled(busy)
+                            .label("Customize")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.prefill_from_topic(&topic_for_customize, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(btn_id)
+                            .small()
+                            .primary()
+                            .rounded(radius::SM)
+                            .disabled(busy)
+                            .label("Scaffold")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.handle_scaffold_topic(topic_for_click.clone(), window, cx);
+                            })),
+                    ),
             )
     }
 
@@ -934,6 +1547,14 @@ impl CatalogView {
     }
 }
 
+fn builder_field_label(label: &'static str, cx: &App) -> Div {
+    div()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(type_scale::META)
+        .text_color(colors::text_muted())
+        .child(label)
+}
+
 fn count_patch_lines(patch: &str) -> (usize, usize) {
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -974,11 +1595,14 @@ impl Render for CatalogView {
             .child(self.render_tabs_bar(cx))
             .child(
                 div()
+                    .id("catalog-scroll-area")
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .p(space::S5)
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .vertical_scrollbar(&self.scroll_handle)
                     .child(
                         div()
                             .v_flex()

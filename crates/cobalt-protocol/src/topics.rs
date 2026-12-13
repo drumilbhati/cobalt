@@ -23,6 +23,62 @@ pub const SUPPORTED_LANGUAGES: &[&str] = &[
 /// Supported difficulty levels.
 pub const SUPPORTED_DIFFICULTIES: &[&str] = &["easy", "medium", "hard"];
 
+/// Predefined engineering domains for custom problem scaffolding.
+pub const CUSTOM_DOMAINS: &[&str] = &[
+    "Payment & Ledger Engine",
+    "API Gateway & Rate Limiter",
+    "Distributed Job / Webhook Queue",
+    "In-Memory Cache & Storage",
+    "Event Stream / Log Consumer",
+    "RPC / Auth & Session Control",
+    "Observability & Metrics Collector",
+    "General Systems / Custom",
+];
+
+/// Predefined starter repository structures for the AI scaffolder.
+pub const CUSTOM_REPO_SHAPES: &[&str] = &[
+    "Multi-module service + unit & concurrency tests (5-8 files)",
+    "Focused library module + edge-case tests (3-4 files)",
+    "Worker pipeline + deterministic fake clock + benchmark harness",
+    "HTTP/RPC handler + in-memory store + integration test suite",
+];
+
+/// Common production failure modes / starter gaps to embed.
+pub const CUSTOM_FAILURE_MODES: &[&str] = &[
+    "Lock-ordering deadlock or race condition under concurrent workers",
+    "Duplicate side-effects / non-idempotent retries on partial failure",
+    "O(n^2) hot path, cache stampede, or unbounded memory growth",
+    "Missing feature / contract extension with 100% API compatibility",
+    "Silent state corruption, precision drift, or incomplete rollback",
+    "Let local AI choose a realistic production bug aligned with topic",
+];
+
+/// Selectable engineering invariants & test focus areas.
+pub const CUSTOM_FOCUS_AREAS: &[&str] = &[
+    "Thread safety & deadlock-free locking",
+    "Deterministic Clock / I/O traits",
+    "Idempotency & retry deduplication",
+    "Bounded memory & backpressure",
+    "Strict API backward-compatibility",
+    "Graceful shutdown & cancellation",
+    "High-contention stress tests",
+    "O(1) / O(log N) hot-path complexity",
+];
+
+/// Time budget presets (minutes).
+pub const CUSTOM_TIME_LIMITS: &[u32] = &[30, 45, 60, 75, 90];
+
+/// Structured engineering inputs attached to a custom or customized topic
+/// so the local AI CLI receives a rich, concrete scaffolding specification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomProblemSpec {
+    pub domain: String,
+    pub repo_shape: String,
+    pub failure_mode: String,
+    pub focus_areas: Vec<String>,
+    pub scenario_details: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicDefinition {
     pub slug: String,
@@ -31,6 +87,8 @@ pub struct TopicDefinition {
     pub summary: String,
     pub archetype: ProblemArchetype,
     pub default_time_limit_minutes: u32,
+    #[serde(default)]
+    pub custom_spec: Option<CustomProblemSpec>,
 }
 
 impl TopicDefinition {
@@ -50,6 +108,40 @@ impl TopicDefinition {
                     .to_string(),
             archetype,
             default_time_limit_minutes: 45,
+            custom_spec: None,
+        }
+    }
+
+    pub fn custom_with_spec(
+        title: impl Into<String>,
+        archetype: ProblemArchetype,
+        time_limit_minutes: u32,
+        spec: CustomProblemSpec,
+    ) -> Self {
+        let title = title.into();
+        let slug = slugify(&title);
+        let summary = if !spec.scenario_details.trim().is_empty() {
+            spec.scenario_details.trim().to_string()
+        } else {
+            format!("{} — {}", spec.domain, spec.failure_mode)
+        };
+        let category = if spec.domain.trim().is_empty() {
+            "Custom".to_string()
+        } else {
+            spec.domain.clone()
+        };
+        Self {
+            slug: if slug.is_empty() {
+                "custom-topic".to_string()
+            } else {
+                slug
+            },
+            category,
+            title,
+            summary,
+            archetype,
+            default_time_limit_minutes: time_limit_minutes,
+            custom_spec: Some(spec),
         }
     }
 }
@@ -374,6 +466,7 @@ pub fn default_topics() -> Vec<TopicDefinition> {
                 summary: (*summary).to_string(),
                 archetype: *archetype,
                 default_time_limit_minutes: *mins,
+                custom_spec: None,
             },
         )
         .collect()
