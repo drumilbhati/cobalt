@@ -6,20 +6,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     ActiveTheme as _, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme::{colors, layout, radius, space, type_scale};
 use crate::{
     TerminalCliOption, TerminalColorDto, TerminalSnapshotDto, TerminalSpanDto, WorkspaceHandler,
 };
 
 const CELL_WIDTH_PX: f32 = 7.4;
 const CELL_HEIGHT_PX: f32 = 16.0;
-const TERM_BG_RGB: u32 = 0x0d1117;
-const TERM_FG_RGB: u32 = 0xe6edf3;
 
 pub struct TerminalView {
     workspace_id: String,
@@ -63,6 +62,26 @@ impl TerminalView {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// Returns `(label, is_running, has_error)` for the status bar indicator.
+    pub fn status_summary(&self) -> (String, bool, bool) {
+        let label = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.cli_label.clone())
+            .or_else(|| {
+                self.available_clis
+                    .iter()
+                    .find(|c| c.id == self.active_cli_id)
+                    .map(|c| c.label.clone())
+            })
+            .unwrap_or_else(|| self.active_cli_id.clone());
+        match &self.snapshot {
+            Some(s) if s.exited => (label, false, true),
+            Some(_) => (label, true, false),
+            None => (label, false, self.error_message.is_some()),
+        }
     }
 
     pub fn set_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
@@ -229,12 +248,18 @@ impl Render for TerminalView {
             Some(s) if s.exited => (
                 s.exit_status
                     .clone()
-                    .unwrap_or_else(|| "Exited".to_string()),
-                rgb(0xf85149),
+                    .unwrap_or_else(|| "exited".to_string()),
+                colors::error(),
             ),
-            Some(_) => ("Running".to_string(), rgb(0x3fb950)),
-            None => ("Idle".to_string(), rgb(0x8b949e)),
+            Some(_) => ("running".to_string(), colors::pass()),
+            None => ("idle".to_string(), colors::text_muted()),
         };
+
+        let active_chip_style = ButtonCustomVariant::new(cx)
+            .color(colors::accent_tint())
+            .foreground(colors::text_primary())
+            .hover(colors::accent_tint())
+            .active(colors::accent_tint());
 
         div()
             .v_flex()
@@ -242,55 +267,62 @@ impl Render for TerminalView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(TERM_BG_RGB))
+            .bg(colors::bg_workspace())
             .child(
-                // Launcher bar for detected local CLIs + restart control
                 div()
                     .h_flex()
                     .w_full()
-                    .px_2()
-                    .py_1()
-                    .gap_1()
+                    .min_h(layout::PANEL_HEADER_H)
+                    .px(space::S2)
+                    .py(space::S1)
+                    .gap(space::S1)
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .bg(cx.theme().secondary)
+                    .bg(colors::bg_chrome())
                     .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(div().h_flex().gap_1().flex_wrap().items_center().children(
-                        clis.into_iter().map(|cli| {
-                            let is_active = cli.id == active_cli;
-                            let cli_id = cli.id.clone();
-                            let btn =
-                                Button::new(SharedString::from(format!("term-cli-{}", cli.id)))
-                                    .xsmall()
-                                    .label(cli.label);
-                            let btn = if is_active {
-                                btn.primary()
-                            } else {
-                                btn.ghost()
-                            };
-                            btn.on_click(cx.listener(move |this, _, window, cx| {
-                                this.launch_cli(&cli_id, cx);
-                                window.focus(&this.focus_handle, cx);
-                            }))
-                        }),
-                    ))
+                    .border_color(colors::border_subtle())
                     .child(
                         div()
                             .h_flex()
-                            .gap_2()
+                            .gap(space::S1)
+                            .flex_wrap()
+                            .items_center()
+                            .children(clis.into_iter().map(|cli| {
+                                let is_active = cli.id == active_cli;
+                                let cli_id = cli.id.clone();
+                                let btn =
+                                    Button::new(SharedString::from(format!("term-cli-{}", cli.id)))
+                                        .xsmall()
+                                        .rounded(radius::SM)
+                                        .label(cli.label);
+                                let btn = if is_active {
+                                    btn.custom(active_chip_style)
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.launch_cli(&cli_id, cx);
+                                    window.focus(&this.focus_handle, cx);
+                                }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(space::S2)
                             .items_center()
                             .child(
                                 div()
                                     .h_flex()
-                                    .gap_1()
+                                    .gap(space::S1)
                                     .items_center()
-                                    .child(div().size(px(7.)).rounded_full().bg(status_color))
+                                    .child(div().size(px(6.)).rounded_full().bg(status_color))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(type_scale::META)
+                                            .text_color(colors::text_secondary())
                                             .child(status_label),
                                     ),
                             )
@@ -299,6 +331,7 @@ impl Render for TerminalView {
                                     Button::new("term-scroll-bottom")
                                         .xsmall()
                                         .ghost()
+                                        .rounded(radius::SM)
                                         .label(format!("↑{scroll_offset}"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.scroll_offset = 0;
@@ -310,6 +343,7 @@ impl Render for TerminalView {
                                 Button::new("term-restart")
                                     .xsmall()
                                     .ghost()
+                                    .rounded(radius::SM)
                                     .icon(IconName::RefreshCw)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let id = this.active_cli_id.clone();
@@ -322,16 +356,17 @@ impl Render for TerminalView {
             .when_some(self.error_message.clone(), |col, err| {
                 col.child(
                     div()
-                        .px_3()
-                        .py_2()
-                        .bg(rgba(0xf8514922))
-                        .text_xs()
-                        .text_color(rgb(0xff7b72))
+                        .px(space::S3)
+                        .py(space::S2)
+                        .bg(colors::error_tint())
+                        .border_b_1()
+                        .border_color(colors::error())
+                        .text_size(type_scale::CONTROL)
+                        .text_color(colors::error())
                         .child(format!("Terminal error: {err}")),
                 )
             })
             .child(
-                // Interactive terminal surface
                 div()
                     .id("cobalt-pty-surface")
                     .relative()
@@ -339,11 +374,11 @@ impl Render for TerminalView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .p_2()
-                    .bg(rgb(TERM_BG_RGB))
+                    .p(space::S2)
+                    .bg(colors::bg_workspace())
                     .border_1()
                     .border_color(if is_focused {
-                        cx.theme().primary
+                        colors::border_focus()
                     } else {
                         rgba(0x00000000).into()
                     })
@@ -358,7 +393,6 @@ impl Render for TerminalView {
                     .on_key_down(cx.listener(Self::handle_key_down))
                     .on_scroll(cx.listener(Self::handle_scroll_wheel))
                     .child(
-                        // Invisible zero-cost bounds observer to keep PTY rows/cols synced to pane size
                         canvas(
                             move |bounds, _window, cx| {
                                 let w = f32::from(bounds.size.width);
@@ -391,8 +425,8 @@ fn render_terminal_screen(
             .v_flex()
             .size_full()
             .font_family(mono_font)
-            .text_xs()
-            .text_color(rgb(0x8b949e))
+            .text_size(type_scale::CONTROL)
+            .text_color(colors::text_muted())
             .child("Starting workspace terminal...")
             .into_any_element();
     };
@@ -405,7 +439,7 @@ fn render_terminal_screen(
         .v_flex()
         .size_full()
         .font_family(mono_font)
-        .text_size(px(12.))
+        .text_size(type_scale::CONTROL)
         .line_height(px(CELL_HEIGHT_PX))
         .children(snap.rows.iter().enumerate().map(|(row_idx, row)| {
             let row_has_cursor = show_cursor && row_idx == cursor_row;
@@ -470,13 +504,13 @@ fn render_terminal_row(
                 let e = flat_text.len();
                 let cursor_style = if is_focused {
                     HighlightStyle {
-                        color: Some(rgb(TERM_BG_RGB).into()),
-                        background_color: Some(rgb(0x58a6ff).into()),
+                        color: Some(colors::bg_workspace()),
+                        background_color: Some(colors::accent()),
                         ..Default::default()
                     }
                 } else {
                     HighlightStyle {
-                        background_color: Some(rgba(0x58a6ff44).into()),
+                        background_color: Some(colors::accent_tint()),
                         ..Default::default()
                     }
                 };
@@ -503,16 +537,16 @@ fn render_terminal_row(
         .h(px(CELL_HEIGHT_PX))
         .whitespace_nowrap()
         .overflow_hidden()
-        .text_color(rgb(TERM_FG_RGB))
+        .text_color(colors::text_primary())
         .child(StyledText::new(flat_text).with_highlights(highlights))
 }
 
 fn span_to_highlight_style(span: &TerminalSpanDto) -> Option<HighlightStyle> {
-    let mut fg = resolve_color(span.fg, true);
-    let mut bg = resolve_color(span.bg, false);
+    let mut fg = resolve_color(span.fg);
+    let mut bg = resolve_color(span.bg);
     if span.inverse {
-        let orig_fg = fg.unwrap_or_else(|| rgb(TERM_FG_RGB).into());
-        let orig_bg = bg.unwrap_or_else(|| rgb(TERM_BG_RGB).into());
+        let orig_fg = fg.unwrap_or_else(colors::text_primary);
+        let orig_bg = bg.unwrap_or_else(colors::bg_workspace);
         fg = Some(orig_bg);
         bg = Some(orig_fg);
     }
@@ -533,7 +567,7 @@ fn span_to_highlight_style(span: &TerminalSpanDto) -> Option<HighlightStyle> {
     })
 }
 
-fn resolve_color(color: TerminalColorDto, _is_fg: bool) -> Option<Hsla> {
+fn resolve_color(color: TerminalColorDto) -> Option<Hsla> {
     match color {
         TerminalColorDto::Default => None,
         TerminalColorDto::Rgb(r, g, b) => {
@@ -546,8 +580,8 @@ fn resolve_color(color: TerminalColorDto, _is_fg: bool) -> Option<Hsla> {
 
 fn ansi_256_color(idx: u8) -> Rgba {
     const ANSI16: [u32; 16] = [
-        0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4, 0x6e7681,
-        0xffa198, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf0f6fc,
+        0x32384A, 0xEF4444, 0x22C55E, 0xEAB308, 0x3B82F6, 0x949BA8, 0x60A5FA, 0xCBD5E1, 0x5E6573,
+        0xF87171, 0x4ADE80, 0xFACC15, 0x60A5FA, 0xE2E8F0, 0x93C5FD, 0xECEFF4,
     ];
     if idx < 16 {
         return rgb(ANSI16[idx as usize]);
@@ -575,7 +609,6 @@ fn keystroke_to_pty_bytes(ks: &Keystroke, clipboard_text: Option<String>) -> Opt
         );
     }
 
-    // Do not swallow OS shortcuts like Cmd+Q / Cmd+W / Cmd+C.
     if ks.modifiers.platform {
         return None;
     }

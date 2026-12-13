@@ -1,4 +1,4 @@
-//! Dark-themed Problem Catalog screen listing multi-language repo-scale
+//! Minimal dark-mode Problem Catalog listing multi-language repo-scale
 //! problems from the Control Plane and hydrating MinIO bundles on launch.
 
 use std::collections::HashMap;
@@ -7,14 +7,16 @@ use std::sync::Arc;
 
 use cobalt_protocol::{AuthSession, ProblemArchetype, ProblemSummary, SessionMode};
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
-    label::Label,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     scroll::ScrollableElement as _,
-    ActiveTheme as _, Disableable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::theme::{
+    colors, layout, periodic_tile_mark, radius, space, type_scale, vertical_divider,
+};
 use crate::{CatalogHandler, WorkspaceViewModel};
 
 type OpenWorkspaceCallback = Rc<dyn Fn(WorkspaceViewModel, &mut Window, &mut App)>;
@@ -128,12 +130,6 @@ impl CatalogView {
                 this.starting_slug = None;
                 match result {
                     Ok(model) => {
-                        let cb = this.on_open_workspace.clone();
-                        cx.defer(move |cx| {
-                            // Hand off on next frame; WorkspaceView update handles editor sync.
-                            let _ = &cb;
-                            let _ = cx;
-                        });
                         (this.on_open_workspace)(model, window, cx);
                     }
                     Err(err) => {
@@ -149,8 +145,8 @@ impl CatalogView {
         let (mode_label, user_label) = match &self.session {
             Some(s) => {
                 let mode = match s.mode {
-                    SessionMode::B2cPractice => "B2C Practice",
-                    SessionMode::B2bAssessment => "B2B Assessment",
+                    SessionMode::B2cPractice => "B2C",
+                    SessionMode::B2bAssessment => "B2B",
                 };
                 (mode, s.user.display_name.clone())
             }
@@ -160,54 +156,58 @@ impl CatalogView {
         div()
             .h_flex()
             .w_full()
-            .h(px(48.))
-            .px_4()
-            .gap_3()
+            .h(layout::TOP_BAR_H)
+            .px(space::S3)
+            .gap(space::S3)
             .justify_between()
             .items_center()
             .overflow_hidden()
-            .bg(cx.theme().secondary)
+            .bg(colors::bg_chrome())
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(colors::border_subtle())
             .child(
                 div()
                     .h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_3()
+                    .gap(space::S2)
                     .items_center()
                     .overflow_hidden()
-                    .child(Label::new("Cobalt — Problem Catalog"))
+                    .child(periodic_tile_mark())
+                    .child(vertical_divider(14.))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().muted)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(mode_label),
+                            .text_size(type_scale::BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::text_primary())
+                            .child("Problem Catalog"),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(type_scale::META)
+                            .text_color(colors::text_muted())
+                            .child(format!("· {mode_label}")),
                     ),
             )
             .child(
                 div()
                     .h_flex()
                     .flex_shrink_0()
-                    .gap_2()
+                    .gap(space::S2)
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .mr_2()
+                            .text_size(type_scale::CONTROL)
+                            .text_color(colors::text_secondary())
                             .child(user_label),
                     )
+                    .child(vertical_divider(14.))
                     .child(
                         Button::new("refresh-catalog")
+                            .xsmall()
+                            .ghost()
+                            .rounded(radius::SM)
                             .label("Refresh")
                             .disabled(self.loading || self.starting_slug.is_some())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -216,12 +216,17 @@ impl CatalogView {
                                 }
                             })),
                     )
-                    .child(Button::new("catalog-sign-out").label("Sign Out").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let cb = this.on_sign_out.clone();
-                            cx.defer(move |cx| (cb)(cx));
-                        }),
-                    )),
+                    .child(
+                        Button::new("catalog-sign-out")
+                            .xsmall()
+                            .ghost()
+                            .rounded(radius::SM)
+                            .label("Sign Out")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let cb = cx.entity().read(cx).on_sign_out.clone();
+                                cx.defer(move |cx| (cb)(cx));
+                            })),
+                    ),
             )
     }
 
@@ -250,9 +255,10 @@ impl CatalogView {
             .unwrap_or_else(|| problem.primary_language.clone())
     }
 
-    fn render_problem_card(
+    fn render_problem_row(
         &self,
         problem: &ProblemSummary,
+        is_first: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let archetype_label = match problem.archetype {
@@ -278,7 +284,7 @@ impl CatalogView {
             .map(|v| v.runtime_image.as_str())
             .unwrap_or(problem.runtime_image.as_str());
 
-        let language_pills: Vec<_> = if problem.available_languages.is_empty() {
+        let language_options: Vec<_> = if problem.available_languages.is_empty() {
             vec![selected_language.clone()]
         } else {
             problem
@@ -288,89 +294,108 @@ impl CatalogView {
                 .collect()
         };
 
+        let active_lang_style = ButtonCustomVariant::new(cx)
+            .color(colors::accent_tint())
+            .foreground(colors::text_primary())
+            .hover(colors::accent_tint())
+            .active(colors::accent_tint());
+
         let problem_clone = problem.clone();
         let start_language = selected_language.clone();
         let btn_id = format!("start-{}", problem.slug);
+        let row_id = format!("problem-row-{}", problem.slug);
 
         div()
+            .id(SharedString::from(row_id))
             .h_flex()
             .w_full()
-            .p_5()
+            .px(space::S4)
+            .py(space::S3)
             .justify_between()
             .items_center()
-            .gap_4()
-            .rounded_lg()
-            .bg(cx.theme().secondary)
-            .border_1()
-            .border_color(cx.theme().border)
+            .gap(space::S4)
+            .bg(colors::bg_workspace())
+            .hover(|s| s.bg(colors::bg_hover()))
+            .when(!is_first, |el| {
+                el.border_t_1().border_color(colors::border_subtle())
+            })
             .child(
                 div()
                     .v_flex()
-                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(space::S1)
                     .child(
                         div()
                             .h_flex()
-                            .gap_2()
+                            .gap(space::S2)
                             .items_center()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_semibold()
+                                    .text_size(type_scale::SECTION_HEADER)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::text_primary())
                                     .child(problem.title.clone()),
                             )
-                            .child(badge(archetype_label, cx))
-                            .child(badge(&problem.difficulty, cx)),
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_muted())
+                                    .child(format!("{archetype_label} · {}", problem.difficulty)),
+                            ),
                     )
                     .child(
                         div()
                             .h_flex()
-                            .gap_2()
+                            .gap(space::S1)
                             .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Language:"),
-                            )
-                            .children(language_pills.into_iter().map(|lang| {
+                            .flex_wrap()
+                            .children(language_options.into_iter().map(|lang| {
                                 let is_selected = lang == selected_language;
                                 let pill_id = format!("lang-{}-{}", problem.slug, lang);
                                 let prob_slug = problem.slug.clone();
                                 let lang_value = lang.clone();
-                                Button::new(SharedString::from(pill_id))
+                                let btn = Button::new(SharedString::from(pill_id))
+                                    .xsmall()
+                                    .rounded(radius::SM)
                                     .label(lang)
-                                    .when(is_selected, |b| b.primary())
                                     .disabled(busy)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.selected_languages
                                             .insert(prob_slug.clone(), lang_value.clone());
                                         cx.notify();
-                                    }))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} • {} • v{} • {} min • sandbox {}",
-                                problem.slug,
-                                selected_language,
-                                display_version,
-                                display_time_limit,
-                                display_runtime
-                            )),
+                                    }));
+                                if is_selected {
+                                    btn.custom(active_lang_style)
+                                } else {
+                                    btn.ghost()
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .pl(space::S2)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_features(type_scale::tabular_nums())
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_muted())
+                                    .child(format!(
+                                        "{} · v{} · {}m · {}",
+                                        problem.slug,
+                                        display_version,
+                                        display_time_limit,
+                                        display_runtime
+                                    )),
+                            ),
                     ),
             )
             .child(
                 Button::new(SharedString::from(btn_id))
+                    .small()
                     .primary()
+                    .rounded(radius::SM)
                     .disabled(busy)
-                    .label(if is_starting {
-                        "Hydrating Bundle..."
-                    } else {
-                        "Start Problem"
-                    })
+                    .label(if is_starting { "Opening..." } else { "Open" })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.handle_start_problem(
                             problem_clone.clone(),
@@ -383,106 +408,116 @@ impl CatalogView {
     }
 }
 
-fn badge(text: &str, cx: &App) -> impl IntoElement {
-    div()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_string())
-}
-
 impl Render for CatalogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let error_banner = self.error_message.as_ref().map(|msg| {
             div()
                 .w_full()
-                .px_4()
-                .py_3()
-                .rounded_md()
+                .px(space::S3)
+                .py(space::S2)
+                .rounded(radius::SM)
                 .border_1()
-                .border_color(cx.theme().danger)
-                .bg(cx.theme().muted)
-                .text_xs()
-                .text_color(cx.theme().danger)
+                .border_color(colors::error())
+                .bg(colors::error_tint())
+                .text_size(type_scale::CONTROL)
+                .text_color(colors::error())
                 .child(msg.clone())
         });
+
+        let has_problems = !self.loading && !self.problems.is_empty();
 
         div()
             .v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(colors::bg_chrome())
+            .text_color(colors::text_primary())
             .child(self.render_header(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p_6()
+                    .p(space::S6)
                     .overflow_y_scrollbar()
                     .child(
                         div()
                             .v_flex()
                             .w_full()
-                            .max_w(px(960.))
+                            .max_w(px(920.))
                             .mx_auto()
-                            .gap_4()
+                            .gap(space::S3)
                             .child(
                                 div()
-                                    .v_flex()
-                                    .gap_1()
+                                    .h_flex()
+                                    .justify_between()
+                                    .items_baseline()
                                     .child(
                                         div()
-                                            .text_lg()
-                                            .font_semibold()
-                                            .child("Select an Assessment Problem"),
+                                            .text_size(type_scale::SECTION_HEADER)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::text_primary())
+                                            .child("Assessment Workspaces"),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Bundles are fetched from MinIO, SHA-256 verified, and hydrated into an isolated local Git workspace.",
-                                            ),
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .font_features(type_scale::tabular_nums())
+                                            .text_size(type_scale::META)
+                                            .text_color(colors::text_muted())
+                                            .child(format!("{} available", self.problems.len())),
                                     ),
                             )
                             .when_some(error_banner, |el, b| el.child(b))
                             .when(self.loading, |el| {
                                 el.child(
                                     div()
-                                        .p_6()
-                                        .rounded_lg()
-                                        .bg(cx.theme().secondary)
+                                        .p(space::S4)
+                                        .rounded(radius::MD)
+                                        .bg(colors::bg_workspace())
                                         .border_1()
-                                        .border_color(cx.theme().border)
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Loading problem catalog..."),
+                                        .border_color(colors::border_subtle())
+                                        .text_size(type_scale::BODY)
+                                        .text_color(colors::text_secondary())
+                                        .child("Loading catalog..."),
                                 )
                             })
-                            .when(!self.loading && self.problems.is_empty() && self.error_message.is_none(), |el| {
+                            .when(
+                                !self.loading
+                                    && self.problems.is_empty()
+                                    && self.error_message.is_none(),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .p(space::S4)
+                                            .rounded(radius::MD)
+                                            .bg(colors::bg_workspace())
+                                            .border_1()
+                                            .border_color(colors::border_subtle())
+                                            .text_size(type_scale::BODY)
+                                            .text_color(colors::text_secondary())
+                                            .child(
+                                                "No published problems found. Seed MinIO bundles via cobalt-control-plane.",
+                                            ),
+                                    )
+                                },
+                            )
+                            .when(has_problems, |el| {
                                 el.child(
                                     div()
-                                        .p_6()
-                                        .rounded_lg()
-                                        .bg(cx.theme().secondary)
+                                        .v_flex()
+                                        .w_full()
+                                        .rounded(radius::MD)
+                                        .overflow_hidden()
                                         .border_1()
-                                        .border_color(cx.theme().border)
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("No published problems found yet. Add problem bundles under ./problems and restart cobalt-control-plane."),
+                                        .border_color(colors::border_subtle())
+                                        .bg(colors::bg_workspace())
+                                        .children(
+                                            self.problems.iter().enumerate().map(|(ix, p)| {
+                                                self.render_problem_row(p, ix == 0, cx)
+                                            }),
+                                        ),
                                 )
-                            })
-                            .children(
-                                self.problems
-                                    .iter()
-                                    .map(|p| self.render_problem_card(p, cx)),
-                            ),
+                            }),
                     ),
             )
     }

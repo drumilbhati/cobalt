@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -195,9 +196,11 @@ impl PtySession {
             .take_writer()
             .context("failed acquiring PTY master writer")?;
 
+        let nz_rows = NonZeroU16::new(rows).expect("rows clamped >= 6");
+        let nz_cols = NonZeroU16::new(cols).expect("cols clamped >= 20");
         let parser = Arc::new(Mutex::new(vt100::Parser::new(
-            rows,
-            cols,
+            nz_rows,
+            nz_cols,
             DEFAULT_SCROLLBACK_LEN,
         )));
         let generation = Arc::new(AtomicU64::new(1));
@@ -284,8 +287,10 @@ impl PtySession {
         }
         if let Ok(mut parser) = self.parser.lock() {
             let (cur_rows, cur_cols) = parser.screen().size();
-            if cur_rows != rows || cur_cols != cols {
-                parser.set_size(rows, cols);
+            let nz_rows = NonZeroU16::new(rows).expect("rows clamped >= 6");
+            let nz_cols = NonZeroU16::new(cols).expect("cols clamped >= 20");
+            if cur_rows != nz_rows || cur_cols != nz_cols {
+                parser.set_size(nz_rows, nz_cols);
                 self.generation.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -313,9 +318,11 @@ impl PtySession {
             };
         };
 
-        parser.set_scrollback(scroll_offset);
+        parser.screen_mut().set_scrollback(scroll_offset);
         let screen = parser.screen();
-        let (rows_count, cols_count) = screen.size();
+        let (nz_rows, nz_cols) = screen.size();
+        let rows_count = nz_rows.get();
+        let cols_count = nz_cols.get();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0 && !exited;
 
@@ -332,7 +339,7 @@ impl PtySession {
                 let ch = if cell.has_contents() {
                     cell.contents()
                 } else {
-                    " ".to_string()
+                    " "
                 };
                 let fg = TerminalColor::from(cell.fgcolor());
                 let bg = TerminalColor::from(cell.bgcolor());
@@ -349,12 +356,12 @@ impl PtySession {
                         && last.underline == underline
                         && last.inverse == inverse
                     {
-                        last.text.push_str(&ch);
+                        last.text.push_str(ch);
                         continue;
                     }
                 }
                 spans.push(TerminalSpan {
-                    text: ch,
+                    text: ch.to_string(),
                     fg,
                     bg,
                     bold,
@@ -368,7 +375,7 @@ impl PtySession {
 
         // Restore live viewport after reading scrollback snapshot.
         if scroll_offset != 0 {
-            parser.set_scrollback(0);
+            parser.screen_mut().set_scrollback(0);
         }
 
         TerminalSnapshot {
@@ -615,6 +622,20 @@ mod tests {
 
         assert!(saw_marker, "expected PTY output to contain COBALT_PTY_OK");
         assert!(manager.had_recent_output("ws-pty-test", Duration::from_secs(5)));
+
+        // Regression test: scrolling back past screen height must never panic on underflow.
+        manager
+            .write_bytes(
+                "ws-pty-test",
+                b"for i in $(seq 1 90); do echo LINE_$i; done\r",
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let scrolled_mid = manager.snapshot("ws-pty-test", 50).unwrap();
+        assert_eq!(scrolled_mid.rows.len(), 24);
+        let scrolled_max = manager.snapshot("ws-pty-test", 2000).unwrap();
+        assert_eq!(scrolled_max.rows.len(), 24);
+
         manager.close_session("ws-pty-test");
     }
 }

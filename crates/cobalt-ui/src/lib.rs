@@ -6,13 +6,13 @@
 mod auth_view;
 mod catalog_view;
 mod terminal_view;
+pub mod theme;
 mod workspace_view;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use cobalt_protocol::{AuthSession, OAuthProvider, ProblemSummary};
-use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use auth_view::AuthView;
@@ -219,6 +219,17 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
     fn poll_workspace_changes(&self, _workspace_id: &str) -> WorkspaceChangesDto {
         WorkspaceChangesDto::default()
     }
+
+    fn send_acp_prompt(
+        &self,
+        _workspace_id: &str,
+        _turn_id: &str,
+        _prompt: &str,
+    ) -> Result<Vec<String>, String> {
+        Ok(vec![
+            "Prompt queued locally. Connect an ACP agent binary or switch to AI Terminal for direct CLI execution.".to_string(),
+        ])
+    }
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
@@ -374,7 +385,7 @@ pub fn run_desktop_app(
                 gpui_kit::component::input::ShowCompletions,
                 Some("Input"),
             )]);
-            Theme::change(ThemeMode::Dark, None, cx);
+            theme::apply_cobalt_theme(cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

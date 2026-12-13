@@ -1,43 +1,84 @@
-//! Dark-themed native GPUI IDE Workspace using `gpui-component` Tree-sitter
-//! syntax-highlighted `Editor`, hierarchical file `tree`, multi-file `TabBar`,
-//! `Breadcrumb`, virtualized `Diff` viewer, and integrated public test runner.
+//! Technical dark-mode native GPUI IDE Workspace (`Zed` / `Linear` / `Raycast`
+//! inspired aesthetic).
+//!
+//! Layout structure:
+//! - Top Bar (`36px`): `Co 27` periodic mark + problem title | centered monospace
+//!   countdown timer | `Run Tests` + Cobalt `Submit`.
+//! - 3-Pane Docked Split (`0px` radius, `1px` `#222633` hairline dividers):
+//!   - Left Rail (`20%`, min `220px`, collapsible): `Files` tree & `Spec` toggle.
+//!   - Center Pane (`52%`): single-row file tabs, `Code` / `Diff` view toggle,
+//!     Tree-sitter `Editor` / split `Diff`, and collapsible public test console.
+//!   - Right Agent Pane (`28%`, min `320px`, collapsible): live embedded PTY
+//!     `Terminal` (`claude`/`codex`/`gemini`/`zsh`) & structured `ACP` transcript
+//!     with collapsible tool-call/diff rows + bottom-pinned prompt input.
+//! - Bottom Status Bar (`24px`): active local agent with `6px` dot, LSP & cursor
+//!   metadata, provenance recording indicator, and tabular diff summary (`+A -D`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cobalt_protocol::{AuthSession, SessionMode};
 use gpui_kit::component::{
     breadcrumb::{Breadcrumb, BreadcrumbItem},
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
     input::{
         CompletionMenuOptions, CompletionProvider, DefinitionProvider, Editor, EditorState,
-        GutterStyle, HoverProvider, InputEvent, Rope, RopeExt as _, TabSize,
+        GutterStyle, HoverProvider, Input, InputEvent, InputState, Rope, RopeExt as _, TabSize,
     },
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
     tab::{Tab, TabBar},
     text::TextView,
-    theme::{Theme, ThemeMode},
     tree::{tree, TreeEntry, TreeItem, TreeState},
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use cobalt_protocol::AuthSession;
+
 use crate::terminal_view::TerminalView;
+use crate::theme::{
+    colors, layout, periodic_tile_mark, radius, space, type_scale, vertical_divider,
+};
 use crate::{LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel};
 
 type SignOutCallback = Rc<dyn Fn(&mut App)>;
 type BackToCatalogCallback = Rc<dyn Fn(&mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftRailTab {
+    Files,
+    Spec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CenterMode {
+    Code,
+    Diff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPaneTab {
-    Brief,
-    Agent,
+    Terminal,
+    Acp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcpRowKind {
+    Turn { role: &'static str, body: String },
+    ToolCall { title: String, detail: String },
+    DiffChunk { title: String, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiffStats {
+    files: usize,
+    added: usize,
+    removed: usize,
 }
 
 struct OpenBuffer {
@@ -140,8 +181,15 @@ pub struct WorkspaceView {
     active_file: String,
     diff_state: Entity<DiffState>,
     terminal_view: Entity<TerminalView>,
+    acp_prompt_input: Entity<InputState>,
+    _acp_input_sub: Subscription,
+    expanded_acp_rows: HashSet<usize>,
+    acp_turn_counter: usize,
     has_diff_files: bool,
+    diff_stats: DiffStats,
     diff_mode: DiffMode,
+    left_tab: LeftRailTab,
+    center_mode: CenterMode,
     right_tab: RightPaneTab,
     show_explorer: bool,
     show_console: bool,
@@ -150,10 +198,10 @@ pub struct WorkspaceView {
     last_test_run: Option<PublicTestRunResult>,
     lsp_status: LspStatusSnapshot,
     status_message: String,
-    is_dark: bool,
     _diff_task: Option<Task<()>>,
     _lsp_poll_task: Option<Task<()>>,
     _test_task: Option<Task<()>>,
+    _acp_task: Option<Task<()>>,
     on_back_to_catalog: BackToCatalogCallback,
     on_sign_out: SignOutCallback,
 }
@@ -171,6 +219,20 @@ impl WorkspaceView {
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
         let terminal_view = cx.new(|cx| TerminalView::new(workspace_handler.clone(), cx));
+        let acp_prompt_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ask local ACP agent..."));
+        let acp_input_sub = cx.subscribe_in(
+            &acp_prompt_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.handle_send_acp_prompt(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => {
+                    cx.notify();
+                }
+            },
+        );
 
         let mut view = Self {
             model: WorkspaceViewModel::default(),
@@ -182,23 +244,37 @@ impl WorkspaceView {
             active_file: String::new(),
             diff_state,
             terminal_view,
+            acp_prompt_input,
+            _acp_input_sub: acp_input_sub,
+            expanded_acp_rows: HashSet::new(),
+            acp_turn_counter: 0,
             has_diff_files: false,
-            diff_mode: DiffMode::Unified,
-            right_tab: RightPaneTab::Brief,
+            diff_stats: DiffStats {
+                files: 0,
+                added: 0,
+                removed: 0,
+            },
+            diff_mode: DiffMode::Split,
+            left_tab: LeftRailTab::Files,
+            center_mode: CenterMode::Code,
+            right_tab: RightPaneTab::Terminal,
             show_explorer: true,
-            show_console: true,
+            show_console: false,
             show_inspector: true,
             running_tests: false,
             last_test_run: None,
             lsp_status: LspStatusSnapshot::default(),
-            status_message: "Ready — AI Terminal standby".to_string(),
-            is_dark: true,
+            status_message: "Workspace ready".to_string(),
             _diff_task: None,
             _lsp_poll_task: None,
             _test_task: None,
+            _acp_task: None,
             on_back_to_catalog,
             on_sign_out,
         };
+        view.diff_state.update(cx, |state, cx| {
+            state.set_mode(DiffMode::Split, cx);
+        });
         if !model.workspace_id.is_empty() || !model.active_file.is_empty() {
             view.load_model(model, window, cx);
         }
@@ -215,6 +291,8 @@ impl WorkspaceView {
         self.open_tabs.clear();
         self.last_test_run = None;
         self.running_tests = false;
+        self.expanded_acp_rows.clear();
+        self.acp_turn_counter = 0;
 
         let tree_items = build_file_tree(&model.files);
         self.tree_state.update(cx, |tree, cx| {
@@ -241,18 +319,20 @@ impl WorkspaceView {
             self.lsp_status = LspStatusSnapshot::default();
         }
 
-        self.status_message =
-            "Workspace hydrated — Tree-sitter + LSP + AI Terminal active".to_string();
+        self.status_message = "Workspace hydrated".to_string();
         cx.notify();
     }
 
     pub fn set_session(&mut self, session: Option<AuthSession>, cx: &mut Context<Self>) {
         self.session = session;
-        self.status_message = "Authenticated — workspace ready".to_string();
+        self.status_message = "Session updated".to_string();
         cx.notify();
     }
 
     fn open_file(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.center_mode != CenterMode::Code {
+            self.center_mode = CenterMode::Code;
+        }
         if self.buffers.contains_key(rel_path) {
             self.active_file = rel_path.to_string();
             if !self.open_tabs.iter().any(|p| p == rel_path) {
@@ -272,24 +352,21 @@ impl WorkspaceView {
             return;
         }
 
-        let content =
-            if rel_path == self.model.active_file && !self.model.active_file_content.is_empty() {
-                self.model.active_file_content.clone()
-            } else if !self.model.workspace_id.is_empty() {
-                match self
-                    .workspace_handler
-                    .read_file(&self.model.workspace_id, rel_path)
-                {
-                    Ok(text) => text,
-                    Err(err) => {
-                        self.status_message = format!("Failed reading {rel_path}: {err}");
-                        cx.notify();
-                        return;
-                    }
+        let content = if self.model.workspace_id.is_empty() {
+            String::new()
+        } else {
+            match self
+                .workspace_handler
+                .read_file(&self.model.workspace_id, rel_path)
+            {
+                Ok(text) => text,
+                Err(err) => {
+                    self.status_message = format!("Failed opening {rel_path}: {err}");
+                    cx.notify();
+                    return;
                 }
-            } else {
-                String::new()
-            };
+            }
+        };
 
         self.activate_buffer_with_content(rel_path.to_string(), content, window, cx);
         self.status_message = format!("Opened {rel_path}");
@@ -502,7 +579,6 @@ impl WorkspaceView {
                         }
                     }
 
-                    // Sync external edits from the embedded AI terminal / filesystem watcher.
                     let disk_changes = this.workspace_handler.poll_workspace_changes(&ws_id);
                     if let Some(summary) = disk_changes.provenance_summary {
                         if this.model.provenance_summary != summary {
@@ -651,6 +727,7 @@ impl WorkspaceView {
     }
 
     fn apply_patch_to_diff_state(&mut self, patch: &str, cx: &mut Context<Self>) {
+        self.diff_stats = compute_diff_stats(patch);
         let parsed = if patch.trim().is_empty() {
             Vec::new()
         } else {
@@ -675,7 +752,7 @@ impl WorkspaceView {
         self.save_all_dirty_buffers(cx);
         self.running_tests = true;
         self.show_console = true;
-        self.status_message = "Running local public tests (convenience only)...".to_string();
+        self.status_message = "Running public tests...".to_string();
         cx.notify();
 
         let handler = self.workspace_handler.clone();
@@ -716,125 +793,186 @@ impl WorkspaceView {
         }));
     }
 
+    fn handle_send_acp_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.acp_prompt_input.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.acp_turn_counter += 1;
+        let turn_id = format!("turn-{}", self.acp_turn_counter);
+        self.model.agent_transcript.push(format!("user: {prompt}"));
+        self.acp_prompt_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+
+        let handler = self.workspace_handler.clone();
+        let ws_id = self.model.workspace_id.clone();
+        self._acp_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { handler.send_acp_prompt(&ws_id, &turn_id, &prompt) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(entries) => {
+                        for line in entries {
+                            this.model.agent_transcript.push(line);
+                        }
+                    }
+                    Err(err) => {
+                        this.model
+                            .agent_transcript
+                            .push(format!("tool: acp_error | {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode_label = match &self.session {
-            Some(s) => match s.mode {
-                SessionMode::B2cPractice => "B2C",
-                SessionMode::B2bAssessment => "B2B",
-            },
-            None => "Guest",
-        };
-        let theme_label = if self.is_dark { "Light" } else { "Dark" };
+        let subtle_toggle_on = ButtonCustomVariant::new(cx)
+            .color(colors::bg_hover())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
+
+        let secondary_btn = ButtonCustomVariant::new(cx)
+            .color(colors::bg_elevated())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
 
         div()
             .h_flex()
             .w_full()
-            .h(px(46.))
-            .px_3()
-            .gap_3()
-            .justify_between()
+            .h(layout::TOP_BAR_H)
+            .px(space::S3)
+            .gap(space::S3)
             .items_center()
+            .justify_between()
             .overflow_hidden()
-            .bg(cx.theme().secondary)
+            .bg(colors::bg_chrome())
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(colors::border_subtle())
             .child(
+                // Left: Catalog back trigger + Co 27 tile + problem title
                 div()
                     .h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
+                    .gap(space::S2)
                     .items_center()
                     .overflow_hidden()
+                    .child(
+                        Button::new("back-catalog")
+                            .xsmall()
+                            .ghost()
+                            .rounded(radius::SM)
+                            .icon(IconName::ArrowLeft)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cb = this.on_back_to_catalog.clone();
+                                cx.defer(move |cx| (cb)(cx));
+                            })),
+                    )
+                    .child(periodic_tile_mark())
+                    .child(vertical_divider(14.))
                     .child(
                         div()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_sm()
-                            .font_semibold()
-                            .child(format!("Cobalt — {}", self.model.problem_title)),
-                    )
-                    .when(!self.model.language.is_empty(), |row| {
-                        row.child(pill_badge(&self.model.language, cx.theme().info, cx))
-                    })
-                    .child(pill_badge(mode_label, cx.theme().muted_foreground, cx))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(self.model.time_remaining_label.clone()),
+                            .text_size(type_scale::BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::text_primary())
+                            .child(self.model.problem_title.clone()),
                     ),
             )
             .child(
+                // Center: Monospace countdown timer with tabular numerals
+                div()
+                    .flex_shrink_0()
+                    .px(space::S3)
+                    .py(px(2.))
+                    .rounded(radius::SM)
+                    .bg(colors::bg_elevated())
+                    .border_1()
+                    .border_color(colors::border_subtle())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_features(type_scale::tabular_nums())
+                    .text_size(type_scale::CONTROL)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors::text_primary())
+                    .child(self.model.time_remaining_label.clone()),
+            )
+            .child(
+                // Right: Pane toggles + Sign Out + Run Tests + Submit
                 div()
                     .h_flex()
-                    .flex_shrink_0()
-                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .gap(space::S2)
                     .items_center()
                     .child(
-                        Button::new("toggle-explorer")
-                            .small()
-                            .ghost()
-                            .icon(IconName::PanelLeft)
-                            .when(self.show_explorer, |b| b.primary())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_explorer = !this.show_explorer;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-console")
-                            .small()
-                            .ghost()
-                            .icon(IconName::PanelBottom)
-                            .when(self.show_console, |b| b.primary())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_console = !this.show_console;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-inspector")
-                            .small()
-                            .ghost()
-                            .icon(IconName::PanelRight)
-                            .when(self.show_inspector, |b| b.primary())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_inspector = !this.show_inspector;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("toggle-theme")
-                            .small()
-                            .label(theme_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.is_dark = !this.is_dark;
-                                let next = if this.is_dark {
-                                    ThemeMode::Dark
+                        div()
+                            .h_flex()
+                            .gap(px(2.))
+                            .items_center()
+                            .child({
+                                let b = Button::new("toggle-explorer")
+                                    .xsmall()
+                                    .rounded(radius::SM)
+                                    .icon(IconName::PanelLeft)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_explorer = !this.show_explorer;
+                                        cx.notify();
+                                    }));
+                                if self.show_explorer {
+                                    b.custom(subtle_toggle_on)
                                 } else {
-                                    ThemeMode::Light
-                                };
-                                Theme::change(next, Some(window), cx);
-                                cx.notify();
-                            })),
+                                    b.ghost()
+                                }
+                            })
+                            .child({
+                                let b = Button::new("toggle-console")
+                                    .xsmall()
+                                    .rounded(radius::SM)
+                                    .icon(IconName::PanelBottom)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_console = !this.show_console;
+                                        cx.notify();
+                                    }));
+                                if self.show_console {
+                                    b.custom(subtle_toggle_on)
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .child({
+                                let b = Button::new("toggle-inspector")
+                                    .xsmall()
+                                    .rounded(radius::SM)
+                                    .icon(IconName::PanelRight)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_inspector = !this.show_inspector;
+                                        cx.notify();
+                                    }));
+                                if self.show_inspector {
+                                    b.custom(subtle_toggle_on)
+                                } else {
+                                    b.ghost()
+                                }
+                            }),
                     )
-                    .child(
-                        Button::new("back-catalog")
-                            .small()
-                            .label("Catalog")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let cb = this.on_back_to_catalog.clone();
-                                cx.defer(move |cx| (cb)(cx));
-                            })),
-                    )
+                    .child(vertical_divider(14.))
                     .child(
                         Button::new("sign-out")
-                            .small()
+                            .xsmall()
+                            .ghost()
+                            .rounded(radius::SM)
                             .label("Sign Out")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_session(None, cx);
@@ -846,7 +984,11 @@ impl WorkspaceView {
                     )
                     .child(
                         Button::new("run-public-tests")
-                            .small()
+                            .xsmall()
+                            .custom(secondary_btn)
+                            .rounded(radius::SM)
+                            .border_1()
+                            .border_color(colors::border_subtle())
                             .disabled(self.running_tests)
                             .label(if self.running_tests {
                                 "Running..."
@@ -859,40 +1001,22 @@ impl WorkspaceView {
                     )
                     .child(
                         Button::new("submit-grading")
-                            .small()
+                            .xsmall()
                             .primary()
+                            .rounded(radius::SM)
                             .label("Submit")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_all_dirty_buffers(cx);
                                 this.status_message =
-                                    "Generated .patch & signed provenance log — ready for sandbox grading."
-                                        .into();
+                                    "Patch & provenance signed — ready for sandbox grading"
+                                        .to_string();
                                 cx.notify();
                             })),
                     ),
             )
     }
 
-    fn render_panel_header(title: &str, cx: &App) -> impl IntoElement {
-        div()
-            .h_flex()
-            .w_full()
-            .h(px(32.))
-            .px_3()
-            .items_center()
-            .bg(cx.theme().secondary)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(title.to_string()),
-            )
-    }
-
-    fn render_explorer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_left_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty_paths: HashSet<String> = self
             .buffers
             .iter()
@@ -900,6 +1024,10 @@ impl WorkspaceView {
             .map(|(k, _)| k.clone())
             .collect();
         let view_entity = cx.entity().downgrade();
+        let left_idx = match self.left_tab {
+            LeftRailTab::Files => 0,
+            LeftRailTab::Spec => 1,
+        };
 
         div()
             .v_flex()
@@ -907,86 +1035,139 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
-            .child(Self::render_panel_header("EXPLORER", cx))
+            .rounded(radius::NONE)
+            .bg(colors::bg_chrome())
             .child(
-                div().flex_1().min_h_0().overflow_hidden().child(
-                    tree(
-                        &self.tree_state,
-                        move |ix, entry: &TreeEntry, selected, _window, cx| {
-                            let id_str = entry.item().id.to_string();
-                            let is_folder = entry.is_folder();
-                            let is_expanded = entry.is_expanded();
-                            let is_dirty = dirty_paths.contains(&id_str);
-                            let indent = px((entry.depth() as f32) * 14. + 8.);
-                            let label = entry.item().label.clone();
-                            let entity_handle = view_entity.clone();
-
-                            let icon = if is_folder {
-                                if is_expanded {
-                                    IconName::ChevronDown
+                div()
+                    .h_flex()
+                    .w_full()
+                    .h(layout::PANEL_HEADER_H)
+                    .px(space::S2)
+                    .items_center()
+                    .bg(colors::bg_chrome())
+                    .border_b_1()
+                    .border_color(colors::border_subtle())
+                    .child(
+                        TabBar::new("cobalt-left-tabs")
+                            .small()
+                            .underline()
+                            .selected_index(left_idx)
+                            .child(Tab::new().label("Files"))
+                            .child(Tab::new().label("Spec"))
+                            .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                this.left_tab = if *idx == 0 {
+                                    LeftRailTab::Files
                                 } else {
-                                    IconName::ChevronRight
-                                }
-                            } else {
-                                IconName::File
-                            };
-
-                            ListItem::new(ix)
-                                .pl(indent)
-                                .pr_2()
-                                .py_1()
-                                .selected(selected)
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .min_w_0()
-                                                .child(Icon::from(icon).text_color(if is_folder {
-                                                    cx.theme().muted_foreground
-                                                } else {
-                                                    cx.theme().info
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(label),
-                                                ),
-                                        )
-                                        .when(is_dirty, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().warning)
-                                                    .child("●"),
-                                            )
-                                        }),
-                                )
-                                .on_click(move |_, window, cx| {
-                                    if !is_folder {
-                                        let target = id_str.clone();
-                                        let _ = entity_handle.update(cx, |this, cx| {
-                                            this.open_file(&target, window, cx);
-                                        });
-                                    }
-                                })
-                        },
-                    )
-                    .size_full(),
-                ),
+                                    LeftRailTab::Spec
+                                };
+                                cx.notify();
+                            })),
+                    ),
             )
+            .child(match self.left_tab {
+                LeftRailTab::Files => div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .bg(colors::bg_chrome())
+                    .child(
+                        tree(
+                            &self.tree_state,
+                            move |ix, entry: &TreeEntry, selected, _window, _cx| {
+                                let id_str = entry.item().id.to_string();
+                                let is_folder = entry.is_folder();
+                                let is_expanded = entry.is_expanded();
+                                let is_dirty = dirty_paths.contains(&id_str);
+                                let indent = px((entry.depth() as f32) * 14. + 8.);
+                                let label = entry.item().label.clone();
+                                let entity_handle = view_entity.clone();
+
+                                let icon = if is_folder {
+                                    if is_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    }
+                                } else {
+                                    IconName::File
+                                };
+
+                                ListItem::new(ix)
+                                    .pl(indent)
+                                    .pr(space::S2)
+                                    .py(space::S1)
+                                    .selected(selected)
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(space::S1)
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(space::S2)
+                                                    .min_w_0()
+                                                    .child(Icon::from(icon).size_3p5().text_color(
+                                                        if is_folder {
+                                                            colors::text_muted()
+                                                        } else if selected {
+                                                            colors::accent()
+                                                        } else {
+                                                            colors::text_secondary()
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(type_scale::CONTROL)
+                                                            .text_color(if selected {
+                                                                colors::text_primary()
+                                                            } else {
+                                                                colors::text_secondary()
+                                                            })
+                                                            .child(label),
+                                                    ),
+                                            )
+                                            .when(is_dirty, |row| {
+                                                row.child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded_full()
+                                                        .bg(colors::accent()),
+                                                )
+                                            }),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        if !is_folder {
+                                            let target = id_str.clone();
+                                            let _ = entity_handle.update(cx, |this, cx| {
+                                                this.open_file(&target, window, cx);
+                                            });
+                                        }
+                                    })
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element(),
+                LeftRailTab::Spec => div()
+                    .flex_1()
+                    .min_h_0()
+                    .p(space::S3)
+                    .bg(colors::bg_workspace())
+                    .overflow_y_scrollbar()
+                    .text_size(type_scale::BODY)
+                    .child(TextView::markdown(
+                        "problem-brief",
+                        self.model.brief_markdown.clone(),
+                    ))
+                    .into_any_element(),
+            })
     }
 
-    fn render_editor_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_center_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_index = self
             .open_tabs
             .iter()
@@ -1004,26 +1185,49 @@ impl WorkspaceView {
 
         let gutter_style = GutterStyle::default()
             .with_gap(px(14.))
-            .with_line_number_color(cx.theme().muted_foreground)
-            .with_active_line_number_color(cx.theme().foreground)
-            .with_line_number_font_size(px(12.));
+            .with_line_number_color(colors::text_muted())
+            .with_active_line_number_color(colors::text_secondary())
+            .with_line_number_font_size(type_scale::CONTROL);
 
-        let editor_pane = div()
+        let segmented_active = ButtonCustomVariant::new(cx)
+            .color(colors::accent_tint())
+            .foreground(colors::text_primary())
+            .hover(colors::accent_tint())
+            .active(colors::accent_tint());
+
+        let diff_label = if self.diff_stats.files > 0 {
+            format!(
+                "Diff (+{} -{})",
+                self.diff_stats.added, self.diff_stats.removed
+            )
+        } else {
+            "Diff".to_string()
+        };
+
+        let diff_mode_label = match self.diff_mode {
+            DiffMode::Split => "Unified",
+            _ => "Split",
+        };
+
+        let primary_pane = div()
             .v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .rounded(radius::NONE)
+            .bg(colors::bg_workspace())
             .child(
+                // Single-row file tabs + Code/Diff switcher + action bar
                 div()
                     .h_flex()
                     .w_full()
+                    .h(layout::PANEL_HEADER_H)
                     .items_center()
                     .justify_between()
-                    .bg(cx.theme().secondary)
+                    .bg(colors::bg_chrome())
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(colors::border_subtle())
                     .child(
                         div().flex_1().min_w_0().overflow_hidden().child(
                             TabBar::new("cobalt-editor-tabs")
@@ -1038,7 +1242,7 @@ impl WorkspaceView {
                                         .to_string();
                                     let is_dirty = self.buffers.get(path).is_some_and(|b| b.dirty);
                                     let label = if is_dirty {
-                                        format!("{file_name} ●")
+                                        format!("{file_name} *")
                                     } else {
                                         file_name
                                     };
@@ -1047,10 +1251,10 @@ impl WorkspaceView {
                                     Tab::new()
                                         .label(label)
                                         .prefix(
-                                            div().pl_2().flex().items_center().child(
+                                            div().pl(space::S2).flex().items_center().child(
                                                 Icon::from(IconName::File)
                                                     .size_3p5()
-                                                    .text_color(cx.theme().muted_foreground),
+                                                    .text_color(colors::text_muted()),
                                             ),
                                         )
                                         .when(can_close, |tab| {
@@ -1078,132 +1282,242 @@ impl WorkspaceView {
                         div()
                             .h_flex()
                             .flex_shrink_0()
-                            .gap_1()
-                            .px_2()
+                            .gap(space::S1)
+                            .px(space::S2)
                             .items_center()
-                            .when_some(active_editor.clone(), |bar, ed| {
-                                let fold_ed = ed.clone();
-                                let unfold_ed = ed;
-                                bar.child(
-                                    Button::new("fold-all")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Fold")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            fold_ed.update(cx, |s, cx| s.fold_all(cx));
-                                        })),
-                                )
+                            .child({
+                                let b = Button::new("center-mode-code")
+                                    .xsmall()
+                                    .rounded(radius::SM)
+                                    .label("Code")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.center_mode = CenterMode::Code;
+                                        cx.notify();
+                                    }));
+                                if self.center_mode == CenterMode::Code {
+                                    b.custom(segmented_active)
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .child({
+                                let b = Button::new("center-mode-diff")
+                                    .xsmall()
+                                    .rounded(radius::SM)
+                                    .font_features(type_scale::tabular_nums())
+                                    .label(diff_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.center_mode = CenterMode::Diff;
+                                        if !this.model.workspace_id.is_empty() {
+                                            if let Ok(patch) = this
+                                                .workspace_handler
+                                                .refresh_diff(&this.model.workspace_id)
+                                            {
+                                                this.model.unified_diff = patch.clone();
+                                                this.apply_patch_to_diff_state(&patch, cx);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.center_mode == CenterMode::Diff {
+                                    b.custom(segmented_active)
+                                } else {
+                                    b.ghost()
+                                }
+                            })
+                            .child(vertical_divider(12.))
+                            .when(self.center_mode == CenterMode::Code, |bar| {
+                                bar.when_some(active_editor.clone(), |bar, ed| {
+                                    let fold_ed = ed.clone();
+                                    let unfold_ed = ed;
+                                    bar.child(
+                                        Button::new("fold-all")
+                                            .xsmall()
+                                            .ghost()
+                                            .rounded(radius::SM)
+                                            .label("Fold")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                fold_ed.update(cx, |s, cx| s.fold_all(cx));
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("unfold-all")
+                                            .xsmall()
+                                            .ghost()
+                                            .rounded(radius::SM)
+                                            .label("Unfold")
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                unfold_ed.update(cx, |s, cx| s.unfold_all(cx));
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    Button::new("unfold-all")
+                                    Button::new("save-active-file")
                                         .xsmall()
                                         .ghost()
-                                        .label("Unfold")
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            unfold_ed.update(cx, |s, cx| s.unfold_all(cx));
+                                        .rounded(radius::SM)
+                                        .disabled(!active_dirty)
+                                        .label(if active_dirty { "Save*" } else { "Saved" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_all_dirty_buffers(cx);
+                                            cx.notify();
                                         })),
                                 )
                             })
-                            .child(
-                                Button::new("save-active-file")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(!active_dirty)
-                                    .label(if active_dirty { "Save*" } else { "Saved" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_all_dirty_buffers(cx);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(self.center_mode == CenterMode::Diff, |bar| {
+                                bar.child(
+                                    Button::new("diff-mode-toggle")
+                                        .xsmall()
+                                        .ghost()
+                                        .rounded(radius::SM)
+                                        .label(diff_mode_label)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = match this.diff_mode {
+                                                DiffMode::Split => DiffMode::Unified,
+                                                _ => DiffMode::Split,
+                                            };
+                                            this.diff_mode = next;
+                                            this.diff_state.update(cx, |state, cx| {
+                                                state.set_mode(next, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("refresh-diff-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .rounded(radius::SM)
+                                        .icon(IconName::RefreshCw)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.model.workspace_id.is_empty() {
+                                                if let Ok(patch) = this
+                                                    .workspace_handler
+                                                    .refresh_diff(&this.model.workspace_id)
+                                                {
+                                                    this.model.unified_diff = patch.clone();
+                                                    this.apply_patch_to_diff_state(&patch, cx);
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                )
+                            }),
                     ),
             )
-            .when(!active_path.is_empty(), |col| {
-                let segments: Vec<String> = active_path
-                    .split(['/', '\\'])
-                    .map(ToString::to_string)
-                    .collect();
-                col.child(
-                    div()
-                        .h_flex()
-                        .w_full()
-                        .h(px(26.))
-                        .px_3()
-                        .justify_between()
-                        .items_center()
-                        .bg(cx.theme().background)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            Breadcrumb::new()
-                                .children(segments.into_iter().map(BreadcrumbItem::new)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("syntax: {active_lang}")),
-                        ),
-                )
-            })
+            .when(
+                self.center_mode == CenterMode::Code && !active_path.is_empty(),
+                |col| {
+                    let segments: Vec<String> = active_path
+                        .split(['/', '\\'])
+                        .map(ToString::to_string)
+                        .collect();
+                    col.child(
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .h(layout::BREADCRUMB_H)
+                            .px(space::S3)
+                            .justify_between()
+                            .items_center()
+                            .bg(colors::bg_workspace())
+                            .border_b_1()
+                            .border_color(colors::border_subtle())
+                            .child(
+                                Breadcrumb::new()
+                                    .children(segments.into_iter().map(BreadcrumbItem::new)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_muted())
+                                    .child(active_lang),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(match active_editor {
-                        Some(editor_state) => Editor::new(&editor_state)
-                            .h(relative(1.))
-                            .bordered(false)
-                            .gutter_style(gutter_style)
-                            .into_any_element(),
-                        None => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Select a file from the explorer to start editing.")
-                            .into_any_element(),
+                    .bg(colors::bg_workspace())
+                    .child(match self.center_mode {
+                        CenterMode::Code => match active_editor {
+                            Some(editor_state) => Editor::new(&editor_state)
+                                .h(relative(1.))
+                                .bordered(false)
+                                .gutter_style(gutter_style)
+                                .into_any_element(),
+                            None => div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(type_scale::BODY)
+                                .text_color(colors::text_muted())
+                                .child("Select a file from the left rail to start editing.")
+                                .into_any_element(),
+                        },
+                        CenterMode::Diff => {
+                            if self.has_diff_files {
+                                Diff::new(&self.diff_state)
+                                    .size_full()
+                                    .change_indicator(DiffChangeIndicator::Bars)
+                                    .hover_highlight(DiffHoverHighlight::Line)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(type_scale::BODY)
+                                    .text_color(colors::text_muted())
+                                    .child("Working tree matches base commit.")
+                                    .into_any_element()
+                            }
+                        }
                     }),
             );
 
         if !self.show_console {
-            return editor_pane.into_any_element();
+            return primary_pane.into_any_element();
         }
 
         v_resizable("cobalt-center-vertical")
-            .child(resizable_panel().child(editor_pane))
+            .child(resizable_panel().child(primary_pane))
             .child(
                 resizable_panel()
-                    .size(px(190.))
-                    .size_range(px(110.)..px(420.))
+                    .size(layout::CONSOLE_HEIGHT)
+                    .size_range(layout::CONSOLE_MIN..layout::CONSOLE_MAX)
                     .child(self.render_console_panel(cx)),
             )
             .into_any_element()
     }
 
     fn render_console_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (badge_text, badge_color, body_text) = match &self.last_test_run {
+        let (status_text, status_color, body_text) = match &self.last_test_run {
             _ if self.running_tests => (
                 "RUNNING".to_string(),
-                cx.theme().info,
-                "Executing public test suite inside local workspace cache...".to_string(),
+                colors::accent(),
+                "Executing public test suite...".to_string(),
             ),
             Some(run) if run.passed => (
-                format!("PASS • {} ms", run.duration_ms),
-                cx.theme().success,
+                format!("PASS · {} ms", run.duration_ms),
+                colors::pass(),
                 run.output.clone(),
             ),
             Some(run) => (
-                format!("FAIL (exit {:?}) • {} ms", run.exit_code, run.duration_ms),
-                cx.theme().danger,
+                format!("FAIL (exit {:?}) · {} ms", run.exit_code, run.duration_ms),
+                colors::error(),
                 run.output.clone(),
             ),
             None => (
                 "IDLE".to_string(),
-                cx.theme().muted_foreground,
-                "Click `Run Public Tests` in the toolbar to run local verification tests."
-                    .to_string(),
+                colors::text_muted(),
+                "Run `Run Tests` to execute local public verification tests.".to_string(),
             ),
         };
 
@@ -1213,36 +1527,46 @@ impl WorkspaceView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .rounded(radius::NONE)
+            .bg(colors::bg_workspace())
             .child(
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(32.))
-                    .px_3()
+                    .h(layout::PANEL_HEADER_H)
+                    .px(space::S3)
                     .justify_between()
                     .items_center()
-                    .bg(cx.theme().secondary)
+                    .bg(colors::bg_chrome())
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(colors::border_subtle())
                     .child(
                         div()
                             .h_flex()
-                            .gap_2()
+                            .gap(space::S2)
                             .items_center()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("PUBLIC TEST CONSOLE"),
+                                    .text_size(type_scale::CONTROL)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::text_secondary())
+                                    .child("Test Output"),
                             )
-                            .child(pill_badge(&badge_text, badge_color, cx)),
+                            .child(vertical_divider(12.))
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_features(type_scale::tabular_nums())
+                                    .text_size(type_scale::META)
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            ),
                     )
                     .child(
                         Button::new("rerun-tests-console")
                             .xsmall()
                             .ghost()
+                            .rounded(radius::SM)
                             .icon(IconName::RefreshCw)
                             .disabled(self.running_tests)
                             .label("Run")
@@ -1255,180 +1579,242 @@ impl WorkspaceView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p_3()
+                    .p(space::S3)
                     .overflow_y_scrollbar()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .text_color(cx.theme().foreground)
+                    .text_size(type_scale::CODE)
+                    .text_color(colors::text_primary())
                     .child(body_text),
             )
     }
 
-    fn render_right_panels(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_right_agent_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let right_idx = match self.right_tab {
-            RightPaneTab::Brief => 0,
-            RightPaneTab::Agent => 1,
+            RightPaneTab::Terminal => 0,
+            RightPaneTab::Acp => 1,
         };
 
-        let top_panel = div()
+        div()
             .v_flex()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .rounded(radius::NONE)
+            .bg(colors::bg_workspace())
             .child(
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(32.))
-                    .px_2()
+                    .h(layout::PANEL_HEADER_H)
+                    .px(space::S2)
+                    .justify_between()
                     .items_center()
-                    .bg(cx.theme().secondary)
+                    .bg(colors::bg_chrome())
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(colors::border_subtle())
                     .child(
                         TabBar::new("cobalt-right-tabs")
                             .small()
                             .underline()
                             .selected_index(right_idx)
-                            .child(Tab::new().label("Problem Brief"))
                             .child(Tab::new().label("AI Terminal"))
+                            .child(Tab::new().label("ACP Transcript"))
                             .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                 this.right_tab = if *idx == 0 {
-                                    RightPaneTab::Brief
+                                    RightPaneTab::Terminal
                                 } else {
-                                    RightPaneTab::Agent
+                                    RightPaneTab::Acp
                                 };
-                                if this.right_tab == RightPaneTab::Agent {
+                                if this.right_tab == RightPaneTab::Terminal {
                                     let focus = this.terminal_view.read(cx).focus_handle();
                                     window.focus(&focus, cx);
                                 }
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(type_scale::META)
+                            .text_color(colors::text_muted())
+                            .child(match self.right_tab {
+                                RightPaneTab::Terminal => "PTY",
+                                RightPaneTab::Acp => "JSON-RPC",
+                            }),
                     ),
             )
             .child(match self.right_tab {
-                RightPaneTab::Brief => div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_4()
-                    .overflow_y_scrollbar()
-                    .child(TextView::markdown(
-                        "problem-brief",
-                        self.model.brief_markdown.clone(),
-                    ))
-                    .into_any_element(),
-                RightPaneTab::Agent => div()
+                RightPaneTab::Terminal => div()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
                     .child(self.terminal_view.clone())
                     .into_any_element(),
-            });
+                RightPaneTab::Acp => self.render_acp_panel(cx).into_any_element(),
+            })
+    }
 
-        let diff_mode_label = match self.diff_mode {
-            DiffMode::Split => "Unified",
-            _ => "Split",
-        };
+    fn render_acp_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = parse_acp_rows(&self.model.agent_transcript);
 
-        let bottom_panel = div()
+        div()
             .v_flex()
-            .size_full()
+            .flex_1()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg(colors::bg_workspace())
             .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .when(rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(space::S4)
+                                .text_size(type_scale::CONTROL)
+                                .text_color(colors::text_muted())
+                                .child(
+                                    "No ACP turns recorded. Switch to AI Terminal to run your local CLI (`claude`, `codex`, `gemini`) or enter a structured prompt below.",
+                                ),
+                        )
+                    })
+                    .children(rows.into_iter().enumerate().map(|(ix, row)| {
+                        self.render_acp_row(ix, row, cx)
+                    })),
+            )
+            .child(
+                // Compact prompt input pinned cleanly to the bottom
                 div()
                     .h_flex()
                     .w_full()
-                    .h(px(32.))
-                    .px_3()
-                    .justify_between()
+                    .p(space::S2)
+                    .gap(space::S2)
                     .items_center()
-                    .bg(cx.theme().secondary)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .bg(colors::bg_chrome())
+                    .border_t_1()
+                    .border_color(colors::border_subtle())
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("DIFF VS. BASE COMMIT"),
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.acp_prompt_input).small()),
                     )
                     .child(
-                        div()
-                            .h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("diff-mode-toggle")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(diff_mode_label)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = match this.diff_mode {
-                                            DiffMode::Split => DiffMode::Unified,
-                                            _ => DiffMode::Split,
-                                        };
-                                        this.diff_mode = next;
-                                        this.diff_state.update(cx, |state, cx| {
-                                            state.set_mode(next, cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("refresh-diff-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::RefreshCw)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.model.workspace_id.is_empty() {
-                                            if let Ok(patch) = this
-                                                .workspace_handler
-                                                .refresh_diff(&this.model.workspace_id)
-                                            {
-                                                this.model.unified_diff = patch.clone();
-                                                this.apply_patch_to_diff_state(&patch, cx);
-                                                cx.notify();
-                                            }
-                                        }
-                                    })),
-                            ),
+                        Button::new("send-acp-prompt")
+                            .xsmall()
+                            .primary()
+                            .rounded(radius::SM)
+                            .label("Send")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_send_acp_prompt(window, cx);
+                            })),
                     ),
-            )
-            .child(div().flex_1().min_h_0().overflow_hidden().child(
-                if self.has_diff_files {
-                    Diff::new(&self.diff_state)
-                        .size_full()
-                        .change_indicator(DiffChangeIndicator::Bars)
-                        .hover_highlight(DiffHoverHighlight::Line)
-                        .into_any_element()
-                } else {
-                    div()
-                        .size_full()
-                        .p_4()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No local changes relative to base commit yet. Edit a file to see live diffs.")
-                        .into_any_element()
-                },
-            ));
-
-        v_resizable("cobalt-right-split")
-            .child(resizable_panel().child(top_panel))
-            .child(
-                resizable_panel()
-                    .size(px(280.))
-                    .size_range(px(140.)..px(520.))
-                    .child(bottom_panel),
             )
     }
 
+    fn render_acp_row(&self, ix: usize, row: AcpRowKind, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            AcpRowKind::Turn { role, body } => div()
+                .v_flex()
+                .w_full()
+                .px(space::S3)
+                .py(space::S2)
+                .gap(space::S1)
+                .border_b_1()
+                .border_color(colors::border_subtle())
+                .bg(if role == "you" {
+                    colors::bg_elevated()
+                } else {
+                    colors::bg_workspace()
+                })
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(type_scale::META)
+                        .text_color(if role == "you" {
+                            colors::accent()
+                        } else {
+                            colors::text_muted()
+                        })
+                        .child(role),
+                )
+                .child(
+                    div()
+                        .text_size(type_scale::BODY)
+                        .text_color(colors::text_primary())
+                        .child(body),
+                )
+                .into_any_element(),
+            AcpRowKind::ToolCall { title, detail } | AcpRowKind::DiffChunk { title, detail } => {
+                let expanded = self.expanded_acp_rows.contains(&ix);
+                let chevron = if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                div()
+                    .id(SharedString::from(format!("acp-collapsible-{ix}")))
+                    .v_flex()
+                    .w_full()
+                    .border_b_1()
+                    .border_color(colors::border_subtle())
+                    .bg(colors::bg_chrome())
+                    .child(
+                        div()
+                            .h_flex()
+                            .w_full()
+                            .px(space::S3)
+                            .py(space::S1)
+                            .gap(space::S2)
+                            .items_center()
+                            .hover(|s| s.bg(colors::bg_hover()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded_acp_rows.remove(&ix) {
+                                        this.expanded_acp_rows.insert(ix);
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                Icon::from(chevron)
+                                    .size_3p5()
+                                    .text_color(colors::text_muted()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(type_scale::META)
+                                    .text_color(colors::text_secondary())
+                                    .child(title),
+                            ),
+                    )
+                    .when(expanded, |el| {
+                        el.child(
+                            div()
+                                .px(space::S3)
+                                .py(space::S2)
+                                .bg(colors::bg_elevated())
+                                .border_t_1()
+                                .border_color(colors::border_subtle())
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(type_scale::META)
+                                .text_color(colors::text_secondary())
+                                .child(detail),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
     fn render_status_bar(&self, cx: &App) -> impl IntoElement {
-        let (cursor_label, lang_label, diag_counts) = match self.buffers.get(&self.active_file) {
+        let (cursor_label, diag_counts) = match self.buffers.get(&self.active_file) {
             Some(buf) => {
                 let pos = buf.editor_state.read(cx).cursor_position();
                 let mut errors = 0usize;
@@ -1442,70 +1828,146 @@ impl WorkspaceView {
                 }
                 (
                     format!("Ln {}, Col {}", pos.line + 1, pos.character + 1),
-                    tree_sitter_language_for_path(&self.active_file),
                     (errors, warnings),
                 )
             }
-            None => ("Ln 1, Col 1".to_string(), "text", (0, 0)),
+            None => ("Ln 1, Col 1".to_string(), (0, 0)),
         };
 
-        let lsp_badge_label = self.lsp_status.label.clone();
-        let diag_label = format!("{} err • {} warn", diag_counts.0, diag_counts.1);
+        let (agent_label, agent_running, agent_err) = match self.right_tab {
+            RightPaneTab::Terminal => self.terminal_view.read(cx).status_summary(),
+            RightPaneTab::Acp => ("agy-acp".to_string(), false, false),
+        };
+        let agent_dot = if agent_err {
+            colors::error()
+        } else if agent_running {
+            colors::pass()
+        } else {
+            colors::text_muted()
+        };
+
+        let lsp_color = if self.lsp_status.ready {
+            colors::pass()
+        } else if self.lsp_status.hint.is_some() {
+            colors::warning()
+        } else {
+            colors::text_muted()
+        };
+
+        let diag_label = format!("{}E {}W", diag_counts.0, diag_counts.1);
+        let diff_added_label = format!("+{}", self.diff_stats.added);
+        let diff_removed_label = format!("-{}", self.diff_stats.removed);
 
         div()
             .h_flex()
             .w_full()
-            .h(px(26.))
-            .px_3()
-            .gap_4()
+            .h(layout::STATUS_BAR_H)
+            .px(space::S3)
+            .gap(space::S3)
             .justify_between()
             .items_center()
             .overflow_hidden()
-            .bg(cx.theme().secondary)
+            .bg(colors::bg_chrome())
             .border_t_1()
-            .border_color(cx.theme().border)
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .border_color(colors::border_subtle())
+            .font_family(cx.theme().mono_font_family.clone())
+            .font_features(type_scale::tabular_nums())
+            .text_size(type_scale::META)
+            .text_color(colors::text_muted())
             .child(
                 div()
+                    .h_flex()
                     .flex_1()
                     .min_w_0()
+                    .gap(space::S2)
+                    .items_center()
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(self.status_message.clone()),
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_shrink_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(agent_dot))
+                            .child(
+                                div()
+                                    .text_color(colors::text_secondary())
+                                    .child(agent_label),
+                            ),
+                    )
+                    .child(vertical_divider(11.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(lsp_color)
+                            .child(self.lsp_status.label.clone()),
+                    )
+                    .child(vertical_divider(11.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.status_message.clone()),
+                    ),
             )
             .child(
                 div()
                     .h_flex()
                     .flex_shrink_0()
-                    .gap_4()
+                    .gap(space::S3)
                     .items_center()
                     .child(
                         div()
-                            .text_color(if self.lsp_status.ready {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(lsp_badge_label),
-                    )
-                    .child(
-                        div()
                             .text_color(if diag_counts.0 > 0 {
-                                cx.theme().danger
+                                colors::error()
+                            } else if diag_counts.1 > 0 {
+                                colors::warning()
                             } else {
-                                cx.theme().muted_foreground
+                                colors::text_muted()
                             })
                             .child(diag_label),
                     )
-                    .child(cursor_label)
-                    .child(format!(
-                        "Spaces: {}",
-                        tab_size_for_path(&self.active_file).tab_size
-                    ))
-                    .child(lang_label)
-                    .child(self.model.provenance_summary.clone()),
+                    .child(
+                        div()
+                            .text_color(colors::text_secondary())
+                            .child(cursor_label),
+                    )
+                    .child(vertical_divider(11.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(colors::pass()))
+                            .child(self.model.provenance_summary.clone()),
+                    )
+                    .child(vertical_divider(11.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(space::S1)
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_color(if self.diff_stats.added > 0 {
+                                        colors::pass()
+                                    } else {
+                                        colors::text_muted()
+                                    })
+                                    .child(diff_added_label),
+                            )
+                            .child(
+                                div()
+                                    .text_color(if self.diff_stats.removed > 0 {
+                                        colors::error()
+                                    } else {
+                                        colors::text_muted()
+                                    })
+                                    .child(diff_removed_label),
+                            ),
+                    ),
             )
     }
 }
@@ -1517,28 +1979,28 @@ impl Render for WorkspaceView {
         if self.show_explorer {
             split = split.child(
                 resizable_panel()
-                    .size(px(230.))
-                    .size_range(px(160.)..px(380.))
-                    .child(self.render_explorer_panel(cx)),
+                    .size(layout::LEFT_RAIL_WIDTH)
+                    .size_range(layout::LEFT_RAIL_MIN..layout::LEFT_RAIL_MAX)
+                    .child(self.render_left_rail(cx)),
             );
         }
 
-        split = split.child(resizable_panel().child(self.render_editor_area(cx)));
+        split = split.child(resizable_panel().child(self.render_center_pane(cx)));
 
         if self.show_inspector {
             split = split.child(
                 resizable_panel()
-                    .size(px(400.))
-                    .size_range(px(280.)..px(680.))
-                    .child(self.render_right_panels(cx)),
+                    .size(layout::RIGHT_PANE_WIDTH)
+                    .size_range(layout::RIGHT_PANE_MIN..layout::RIGHT_PANE_MAX)
+                    .child(self.render_right_agent_pane(cx)),
             );
         }
 
         div()
             .v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(colors::bg_chrome())
+            .text_color(colors::text_primary())
             .child(self.render_header(cx))
             .child(
                 div()
@@ -1552,19 +2014,55 @@ impl Render for WorkspaceView {
     }
 }
 
-fn pill_badge(text: &str, color: Hsla, cx: &App) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .bg(cx.theme().muted)
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .text_color(color)
-        .child(text.to_string())
+fn compute_diff_stats(patch: &str) -> DiffStats {
+    let mut files = 0usize;
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in patch.lines() {
+        if line.starts_with("+++ ") {
+            files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    DiffStats {
+        files,
+        added,
+        removed,
+    }
+}
+
+fn parse_acp_rows(transcript: &[String]) -> Vec<AcpRowKind> {
+    transcript
+        .iter()
+        .map(|entry| {
+            if let Some(rest) = entry.strip_prefix("user:") {
+                AcpRowKind::Turn {
+                    role: "you",
+                    body: rest.trim().to_string(),
+                }
+            } else if let Some(rest) = entry.strip_prefix("tool:") {
+                let (title, detail) = rest
+                    .split_once('|')
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .unwrap_or_else(|| ("tool_call".to_string(), rest.trim().to_string()));
+                AcpRowKind::ToolCall { title, detail }
+            } else if let Some(rest) = entry.strip_prefix("diff:") {
+                let (title, detail) = rest
+                    .split_once('|')
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .unwrap_or_else(|| ("diff_proposal".to_string(), rest.trim().to_string()));
+                AcpRowKind::DiffChunk { title, detail }
+            } else {
+                AcpRowKind::Turn {
+                    role: "agent",
+                    body: entry.clone(),
+                }
+            }
+        })
+        .collect()
 }
 
 fn tree_sitter_language_for_path(path: &str) -> &'static str {
@@ -1699,7 +2197,10 @@ fn tree_nodes_to_items(node: &TreeFolderNode, prefix: &str) -> Vec<TreeItem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_file_tree, tab_size_for_path, tree_sitter_language_for_path};
+    use super::{
+        build_file_tree, compute_diff_stats, parse_acp_rows, tab_size_for_path,
+        tree_sitter_language_for_path, AcpRowKind,
+    };
 
     #[test]
     fn maps_file_extensions_to_tree_sitter_languages_and_tab_sizes() {
@@ -1736,5 +2237,32 @@ mod tests {
         assert_eq!(items[1].label, "tests");
         assert_eq!(items[2].label, "Cargo.toml");
         assert_eq!(items[3].label, "PROBLEM.md");
+    }
+
+    #[test]
+    fn computes_diff_stats_and_parses_acp_rows() {
+        let patch = "\
+--- a/src/clock.rs
++++ b/src/clock.rs
+@@ -10,2 +10,3 @@
++    let x = 1;
++    let y = 2;
+-    let old = 0;
+";
+        let stats = compute_diff_stats(patch);
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.added, 2);
+        assert_eq!(stats.removed, 1);
+
+        let rows = parse_acp_rows(&[
+            "user: fix clock".to_string(),
+            "tool: read_file | src/clock.rs".to_string(),
+            "diff: src/clock.rs | +2 -1".to_string(),
+            "Applied fix.".to_string(),
+        ]);
+        assert!(matches!(rows[0], AcpRowKind::Turn { role: "you", .. }));
+        assert!(matches!(rows[1], AcpRowKind::ToolCall { .. }));
+        assert!(matches!(rows[2], AcpRowKind::DiffChunk { .. }));
+        assert!(matches!(rows[3], AcpRowKind::Turn { role: "agent", .. }));
     }
 }
