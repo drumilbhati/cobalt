@@ -12,7 +12,10 @@ use gpui_kit::component::{
     breadcrumb::{Breadcrumb, BreadcrumbItem},
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
-    input::{Editor, EditorState, GutterStyle, InputEvent, TabSize},
+    input::{
+        CompletionMenuOptions, CompletionProvider, DefinitionProvider, Editor, EditorState,
+        GutterStyle, HoverProvider, InputEvent, Rope, RopeExt as _, TabSize,
+    },
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
@@ -25,7 +28,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::{PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel};
+use crate::{LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel};
 
 type SignOutCallback = Rc<dyn Fn(&mut App)>;
 type BackToCatalogCallback = Rc<dyn Fn(&mut App)>;
@@ -39,7 +42,90 @@ enum RightPaneTab {
 struct OpenBuffer {
     editor_state: Entity<EditorState>,
     dirty: bool,
+    last_diags: Vec<lsp_types::Diagnostic>,
     _subscription: Subscription,
+}
+
+struct CobaltEditorLspProvider {
+    workspace_id: String,
+    rel_path: String,
+    handler: Arc<dyn WorkspaceHandler>,
+}
+
+impl CompletionProvider for CobaltEditorLspProvider {
+    fn completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: lsp_types::CompletionContext,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<lsp_types::CompletionResponse>> {
+        let position = text.offset_to_position(offset);
+        let text_snapshot = text.to_string();
+        let handler = self.handler.clone();
+        let workspace_id = self.workspace_id.clone();
+        let rel_path = self.rel_path.clone();
+        let trigger_char = trigger.trigger_character;
+        cx.background_executor().spawn(async move {
+            let items = handler
+                .lsp_completions(
+                    &workspace_id,
+                    &rel_path,
+                    position,
+                    &text_snapshot,
+                    trigger_char,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(lsp_types::CompletionResponse::Array(items))
+        })
+    }
+
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        !new_text.is_empty()
+            && (matches!(new_text, "." | ":" | ">" | "/" | "@")
+                || new_text.chars().all(|ch| ch.is_alphanumeric() || ch == '_'))
+    }
+}
+
+impl HoverProvider for CobaltEditorLspProvider {
+    fn hover(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+        let position = text.offset_to_position(offset);
+        let handler = self.handler.clone();
+        let workspace_id = self.workspace_id.clone();
+        let rel_path = self.rel_path.clone();
+        cx.background_executor().spawn(async move {
+            handler
+                .lsp_hover(&workspace_id, &rel_path, position)
+                .map_err(|e| anyhow::anyhow!(e))
+        })
+    }
+}
+
+impl DefinitionProvider for CobaltEditorLspProvider {
+    fn definitions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<lsp_types::LocationLink>>> {
+        let position = text.offset_to_position(offset);
+        let handler = self.handler.clone();
+        let workspace_id = self.workspace_id.clone();
+        let rel_path = self.rel_path.clone();
+        cx.background_executor().spawn(async move {
+            handler
+                .lsp_definition(&workspace_id, &rel_path, position)
+                .map_err(|e| anyhow::anyhow!(e))
+        })
+    }
 }
 
 pub struct WorkspaceView {
@@ -59,9 +145,11 @@ pub struct WorkspaceView {
     show_inspector: bool,
     running_tests: bool,
     last_test_run: Option<PublicTestRunResult>,
+    lsp_status: LspStatusSnapshot,
     status_message: String,
     is_dark: bool,
     _diff_task: Option<Task<()>>,
+    _lsp_poll_task: Option<Task<()>>,
     _test_task: Option<Task<()>>,
     on_back_to_catalog: BackToCatalogCallback,
     on_sign_out: SignOutCallback,
@@ -97,9 +185,11 @@ impl WorkspaceView {
             show_inspector: true,
             running_tests: false,
             last_test_run: None,
+            lsp_status: LspStatusSnapshot::default(),
             status_message: "Ready — ACP agent standby".to_string(),
             is_dark: true,
             _diff_task: None,
+            _lsp_poll_task: None,
             _test_task: None,
             on_back_to_catalog,
             on_sign_out,
@@ -135,11 +225,13 @@ impl WorkspaceView {
 
         if !initial_file.is_empty() {
             self.activate_buffer_with_content(initial_file, initial_content, window, cx);
+            self.start_lsp_poll_loop(cx);
         } else {
             self.active_file.clear();
+            self.lsp_status = LspStatusSnapshot::default();
         }
 
-        self.status_message = "Workspace hydrated — Tree-sitter highlighting active".to_string();
+        self.status_message = "Workspace hydrated — Tree-sitter + LSP active".to_string();
         cx.notify();
     }
 
@@ -154,6 +246,11 @@ impl WorkspaceView {
             self.active_file = rel_path.to_string();
             if !self.open_tabs.iter().any(|p| p == rel_path) {
                 self.open_tabs.push(rel_path.to_string());
+            }
+            if !self.model.workspace_id.is_empty() {
+                self.lsp_status = self
+                    .workspace_handler
+                    .lsp_status(&self.model.workspace_id, rel_path);
             }
             self.select_in_tree(rel_path, cx);
             if let Some(buf) = self.buffers.get(rel_path) {
@@ -205,8 +302,73 @@ impl WorkspaceView {
                 .folding(true)
                 .searchable(true)
                 .tab_size(tab_size)
-                .default_value(content)
+                .default_value(content.clone())
         });
+
+        if !self.model.workspace_id.is_empty() {
+            let provider = Rc::new(CobaltEditorLspProvider {
+                workspace_id: self.model.workspace_id.clone(),
+                rel_path: rel_path.clone(),
+                handler: self.workspace_handler.clone(),
+            });
+            let view_weak = cx.entity().downgrade();
+            let handler_for_def = self.workspace_handler.clone();
+            let ws_id_for_def = self.model.workspace_id.clone();
+            let current_rel = rel_path.clone();
+            editor_state.update(cx, |state, cx| {
+                let lsp = state.lsp_mut();
+                lsp.completion_provider = Some(provider.clone());
+                lsp.hover_provider = Some(provider.clone());
+                lsp.definition_provider = Some(provider);
+                lsp.completion_menu = CompletionMenuOptions {
+                    max_width: px(460.),
+                };
+                lsp.show_document = Some(Rc::new(move |params, window, cx| {
+                    if params.external == Some(true) {
+                        return false;
+                    }
+                    let Some(target_rel) =
+                        handler_for_def.resolve_workspace_uri(&ws_id_for_def, params.uri.as_str())
+                    else {
+                        let view_msg = view_weak.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = view_msg.update(cx, |this, cx| {
+                                this.status_message =
+                                    "Definition is outside workspace (external/stdlib)".to_string();
+                                cx.notify();
+                            });
+                        });
+                        return true;
+                    };
+                    if target_rel == current_rel {
+                        return false;
+                    }
+                    let selection = params.selection;
+                    let view_jump = view_weak.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = view_jump.update(cx, |this, cx| {
+                            this.open_file(&target_rel, window, cx);
+                            if let Some(sel) = selection {
+                                if let Some(buf) = this.buffers.get(&target_rel) {
+                                    buf.editor_state.update(cx, |ed, cx| {
+                                        ed.unfold_at(sel.start, cx);
+                                        ed.set_cursor_position(sel.start, window, cx);
+                                    });
+                                }
+                            }
+                        });
+                    });
+                    true
+                }));
+                state.refresh(cx);
+            });
+
+            self.lsp_status = self.workspace_handler.lsp_open_document(
+                &self.model.workspace_id,
+                &rel_path,
+                &content,
+            );
+        }
 
         let path_for_sub = rel_path.clone();
         let subscription = cx.subscribe(
@@ -226,6 +388,7 @@ impl WorkspaceView {
             OpenBuffer {
                 editor_state: editor_state.clone(),
                 dirty: false,
+                last_diags: Vec::new(),
                 _subscription: subscription,
             },
         );
@@ -267,9 +430,65 @@ impl WorkspaceView {
         if let Some(buf) = self.buffers.get_mut(rel_path) {
             buf.dirty = false;
         }
+        self.workspace_handler
+            .lsp_change_document(&self.model.workspace_id, rel_path, &content);
         self.schedule_diff_refresh(cx);
         self.status_message = format!("Saved {rel_path}");
         cx.notify();
+    }
+
+    fn start_lsp_poll_loop(&mut self, cx: &mut Context<Self>) {
+        if self.model.workspace_id.is_empty() {
+            return;
+        }
+        self._lsp_poll_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let keep_going = this
+                .update(cx, |this, cx| {
+                    if this.model.workspace_id.is_empty() || this.active_file.is_empty() {
+                        return true;
+                    }
+                    let ws_id = this.model.workspace_id.clone();
+                    let active = this.active_file.clone();
+                    let status = this.workspace_handler.lsp_status(&ws_id, &active);
+                    let mut changed = status != this.lsp_status;
+                    if changed {
+                        if let Some(ref hint) = status.hint {
+                            this.status_message = format!("{} — install via: {hint}", status.label);
+                        } else if status.ready {
+                            this.status_message = format!("{} ready for {active}", status.label);
+                        }
+                    }
+                    this.lsp_status = status;
+
+                    let diags = this.workspace_handler.lsp_diagnostics(&ws_id, &active);
+                    if let Some(buf) = this.buffers.get_mut(&active) {
+                        if buf.last_diags != diags {
+                            buf.last_diags = diags.clone();
+                            let ed = buf.editor_state.clone();
+                            ed.update(cx, |state, cx| {
+                                let rope = state.text().clone();
+                                if let Some(set) = state.diagnostics_mut() {
+                                    set.reset(&rope);
+                                    set.extend(diags);
+                                }
+                                cx.notify();
+                            });
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }));
     }
 
     fn schedule_diff_refresh(&mut self, cx: &mut Context<Self>) {
@@ -335,6 +554,10 @@ impl WorkspaceView {
             return;
         }
         self.open_tabs.remove(pos);
+        if !self.model.workspace_id.is_empty() {
+            self.workspace_handler
+                .lsp_close_document(&self.model.workspace_id, rel_path);
+        }
         if self.active_file == rel_path {
             let next_idx = pos.min(self.open_tabs.len() - 1);
             self.active_file = self.open_tabs[next_idx].clone();
@@ -459,7 +682,7 @@ impl WorkspaceView {
                             .child(format!("Cobalt — {}", self.model.problem_title)),
                     )
                     .when(!self.model.language.is_empty(), |row| {
-                        row.child(pill_badge(&self.model.language, cx.theme().accent, cx))
+                        row.child(pill_badge(&self.model.language, cx.theme().info, cx))
                     })
                     .child(pill_badge(mode_label, cx.theme().muted_foreground, cx))
                     .child(
@@ -655,7 +878,7 @@ impl WorkspaceView {
                                                 .child(Icon::from(icon).text_color(if is_folder {
                                                     cx.theme().muted_foreground
                                                 } else {
-                                                    cx.theme().accent
+                                                    cx.theme().info
                                                 }))
                                                 .child(
                                                     div()
@@ -668,7 +891,7 @@ impl WorkspaceView {
                                             row.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(cx.theme().accent)
+                                                    .text_color(cx.theme().warning)
                                                     .child("●"),
                                             )
                                         }),
@@ -888,12 +1111,12 @@ impl WorkspaceView {
         let (badge_text, badge_color, body_text) = match &self.last_test_run {
             _ if self.running_tests => (
                 "RUNNING".to_string(),
-                cx.theme().accent,
+                cx.theme().info,
                 "Executing public test suite inside local workspace cache...".to_string(),
             ),
             Some(run) if run.passed => (
                 format!("PASS • {} ms", run.duration_ms),
-                cx.theme().accent,
+                cx.theme().success,
                 run.output.clone(),
             ),
             Some(run) => (
@@ -1134,16 +1357,29 @@ impl WorkspaceView {
     }
 
     fn render_status_bar(&self, cx: &App) -> impl IntoElement {
-        let (cursor_label, lang_label) = match self.buffers.get(&self.active_file) {
+        let (cursor_label, lang_label, diag_counts) = match self.buffers.get(&self.active_file) {
             Some(buf) => {
                 let pos = buf.editor_state.read(cx).cursor_position();
+                let mut errors = 0usize;
+                let mut warnings = 0usize;
+                for d in &buf.last_diags {
+                    match d.severity {
+                        Some(lsp_types::DiagnosticSeverity::ERROR) => errors += 1,
+                        Some(lsp_types::DiagnosticSeverity::WARNING) => warnings += 1,
+                        _ => {}
+                    }
+                }
                 (
                     format!("Ln {}, Col {}", pos.line + 1, pos.character + 1),
                     tree_sitter_language_for_path(&self.active_file),
+                    (errors, warnings),
                 )
             }
-            None => ("Ln 1, Col 1".to_string(), "text"),
+            None => ("Ln 1, Col 1".to_string(), "text", (0, 0)),
         };
+
+        let lsp_badge_label = self.lsp_status.label.clone();
+        let diag_label = format!("{} err • {} warn", diag_counts.0, diag_counts.1);
 
         div()
             .h_flex()
@@ -1174,6 +1410,24 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .gap_4()
                     .items_center()
+                    .child(
+                        div()
+                            .text_color(if self.lsp_status.ready {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(lsp_badge_label),
+                    )
+                    .child(
+                        div()
+                            .text_color(if diag_counts.0 > 0 {
+                                cx.theme().danger
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(diag_label),
+                    )
                     .child(cursor_label)
                     .child(format!(
                         "Spaces: {}",
@@ -1254,8 +1508,40 @@ fn tree_sitter_language_for_path(path: &str) -> &'static str {
         "tsx"
     } else if lower.ends_with(".ts") {
         "typescript"
-    } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+    } else if lower.ends_with(".js")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".jsx")
+    {
         "javascript"
+    } else if lower.ends_with(".c") || lower.ends_with(".h") {
+        "c"
+    } else if lower.ends_with(".cpp")
+        || lower.ends_with(".cc")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".hpp")
+        || lower.ends_with(".hh")
+        || lower.ends_with(".hxx")
+    {
+        "cpp"
+    } else if lower.ends_with(".java") {
+        "java"
+    } else if lower.ends_with(".cs") {
+        "csharp"
+    } else if lower.ends_with(".kt") || lower.ends_with(".kts") {
+        "kotlin"
+    } else if lower.ends_with(".swift") {
+        "swift"
+    } else if lower.ends_with(".rb") {
+        "ruby"
+    } else if lower.ends_with(".php") {
+        "php"
+    } else if lower.ends_with(".sql") {
+        "sql"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml"
+    } else if lower.ends_with(".sh") || lower.ends_with(".bash") {
+        "bash"
     } else if lower.ends_with(".toml") {
         "toml"
     } else if lower.ends_with(".json") {
@@ -1271,7 +1557,14 @@ fn tree_sitter_language_for_path(path: &str) -> &'static str {
 
 fn tab_size_for_path(path: &str) -> TabSize {
     let lower = path.to_ascii_lowercase();
-    let spaces = if lower.ends_with(".rs") || lower.ends_with(".py") || lower.ends_with(".go") {
+    let spaces = if lower.ends_with(".rs")
+        || lower.ends_with(".py")
+        || lower.ends_with(".go")
+        || lower.ends_with(".java")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".c")
+        || lower.ends_with(".cs")
+    {
         4
     } else {
         2

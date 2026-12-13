@@ -236,13 +236,36 @@ impl ProblemWorkspace {
 fn ensure_git_baseline(root: &Path) -> Result<String> {
     if !root.join(".git").exists() {
         run_git(root, &["init"])?;
+        write_workspace_git_excludes(root)?;
         run_git(root, &["config", "user.name", "Cobalt Workspace"])?;
         run_git(root, &["config", "user.email", "workspace@cobalt.local"])?;
         run_git(root, &["add", "-A"])?;
         run_git(root, &["commit", "-m", "cobalt: base problem snapshot"])?;
+    } else {
+        write_workspace_git_excludes(root)?;
     }
     let head = run_git(root, &["rev-parse", "HEAD"])?;
     Ok(head.trim().to_string())
+}
+
+fn write_workspace_git_excludes(root: &Path) -> Result<()> {
+    let exclude_path = root.join(".git").join("info").join("exclude");
+    if let Some(parent) = exclude_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let rules = "\
+target/
+Cargo.lock
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+dist/
+build/
+.DS_Store
+";
+    std::fs::write(exclude_path, rules)?;
+    Ok(())
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String> {
@@ -335,6 +358,8 @@ public_test_command = ["echo", "ok"]
 
         ws.write_file("src/lib.rs", "pub fn value() -> i32 { 42 }\n")
             .unwrap();
+        ws.write_file("Cargo.lock", "lockfile\n").unwrap();
+        ws.write_file("target/.rustc_info.json", "{}\n").unwrap();
         assert!(ws.write_file("../escape.txt", "nope").is_err());
         let snap2 = ws.capture_tree_snapshot().unwrap();
         assert_ne!(snap1, snap2);
@@ -342,5 +367,7 @@ public_test_command = ["echo", "ok"]
         let patch = ws.generate_unified_patch().unwrap();
         assert!(patch.contains("-pub fn value() -> i32 { 1 }"));
         assert!(patch.contains("+pub fn value() -> i32 { 42 }"));
+        assert!(!patch.contains("Cargo.lock"));
+        assert!(!patch.contains(".rustc_info.json"));
     }
 }

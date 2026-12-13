@@ -51,12 +51,84 @@ pub struct PublicTestRunResult {
     pub duration_ms: u64,
 }
 
-/// Callback bridge for reading/writing workspace files, refreshing diffs, and running tests.
+/// Snapshot of the language server status for the currently active file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspStatusSnapshot {
+    pub label: String,
+    pub ready: bool,
+    pub hint: Option<String>,
+}
+
+impl Default for LspStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            label: "LSP: off".to_string(),
+            ready: false,
+            hint: None,
+        }
+    }
+}
+
+/// Callback bridge for reading/writing workspace files, refreshing diffs, running tests, and LSP intelligence.
 pub trait WorkspaceHandler: Send + Sync + 'static {
     fn read_file(&self, workspace_id: &str, rel_path: &str) -> Result<String, String>;
     fn write_file(&self, workspace_id: &str, rel_path: &str, content: &str) -> Result<(), String>;
     fn refresh_diff(&self, workspace_id: &str) -> Result<String, String>;
     fn run_public_tests(&self, workspace_id: &str) -> Result<PublicTestRunResult, String>;
+
+    fn lsp_open_document(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _text: &str,
+    ) -> LspStatusSnapshot {
+        LspStatusSnapshot::default()
+    }
+
+    fn lsp_change_document(&self, _workspace_id: &str, _rel_path: &str, _text: &str) {}
+
+    fn lsp_close_document(&self, _workspace_id: &str, _rel_path: &str) {}
+
+    fn lsp_status(&self, _workspace_id: &str, _rel_path: &str) -> LspStatusSnapshot {
+        LspStatusSnapshot::default()
+    }
+
+    fn lsp_completions(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _position: lsp_types::Position,
+        _text: &str,
+        _trigger_char: Option<String>,
+    ) -> Result<Vec<lsp_types::CompletionItem>, String> {
+        Ok(Vec::new())
+    }
+
+    fn lsp_hover(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _position: lsp_types::Position,
+    ) -> Result<Option<lsp_types::Hover>, String> {
+        Ok(None)
+    }
+
+    fn lsp_definition(
+        &self,
+        _workspace_id: &str,
+        _rel_path: &str,
+        _position: lsp_types::Position,
+    ) -> Result<Vec<lsp_types::LocationLink>, String> {
+        Ok(Vec::new())
+    }
+
+    fn lsp_diagnostics(&self, _workspace_id: &str, _rel_path: &str) -> Vec<lsp_types::Diagnostic> {
+        Vec::new()
+    }
+
+    fn resolve_workspace_uri(&self, _workspace_id: &str, _uri: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
@@ -207,6 +279,11 @@ pub fn run_desktop_app(
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-space",
+                gpui_kit::component::input::ShowCompletions,
+                Some("Input"),
+            )]);
             Theme::change(ThemeMode::Dark, None, cx);
 
             let options = WindowOptions {

@@ -538,13 +538,44 @@ public_test_command = ["cargo", "test"]
     }
 
     #[test]
-    fn packages_all_repo_problems_cleanly() {
-        let problems_root = Path::new("../../problems");
-        let variants = discover_problem_variants(problems_root).unwrap();
-        assert!(
-            !variants.is_empty(),
-            "expected at least one problem variant"
-        );
+    fn packages_self_contained_polyglot_catalog_without_repo_problems_dir() {
+        let root = tempfile::tempdir().unwrap();
+        for (lang, file_name, code, cmd) in [
+            ("go", "src/main.go", "package main\n", "[\"go\", \"test\"]"),
+            (
+                "python",
+                "src/main.py",
+                "def f(): pass\n",
+                "[\"python3\", \"-m\", \"unittest\"]",
+            ),
+            (
+                "rust",
+                "src/lib.rs",
+                "pub fn f() {}\n",
+                "[\"cargo\", \"test\"]",
+            ),
+            (
+                "typescript",
+                "src/index.ts",
+                "export const f = () => {};\n",
+                "[\"node\", \"--test\"]",
+            ),
+        ] {
+            let lang_dir = root.path().join("demo-prob").join("languages").join(lang);
+            std::fs::create_dir_all(lang_dir.join("src")).unwrap();
+            std::fs::write(
+                lang_dir.join("cobalt.problem.toml"),
+                format!(
+                    "id = \"demo-prob\"\nversion = \"0.1.0\"\ntitle = \"Demo\"\narchetype = \"concurrency\"\nlanguage = \"{lang}\"\ntime_limit_minutes = 45\npublic_test_command = {cmd}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(lang_dir.join(file_name), code).unwrap();
+        }
+        std::fs::write(root.path().join("demo-prob/PROBLEM.md"), "# Demo\n").unwrap();
+
+        let variants = discover_problem_variants(root.path()).unwrap();
+        assert_eq!(variants.len(), 4);
         for (variant_dir, shared_root) in variants {
             let pkg = package_language_variant(&variant_dir, shared_root.as_deref())
                 .unwrap_or_else(|e| panic!("failed packaging {}: {e:#}", variant_dir.display()));

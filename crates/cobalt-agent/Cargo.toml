@@ -11,8 +11,10 @@ path = "src/bin/mock_acp_agent.rs"
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+portable-pty.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+vt100.workspace = true

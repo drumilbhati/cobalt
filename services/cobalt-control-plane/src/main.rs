@@ -48,14 +48,24 @@ async fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("problems"));
 
+    let seed_only = std::env::args().any(|arg| arg == "--seed");
+
     match sync_problems_dir(&problems_dir, &pool, &storage).await {
         Ok(count) => info!(count, bucket = %storage.bucket(), "MinIO problem catalog synced"),
         Err(err) => {
+            if seed_only {
+                return Err(err).context("failed seeding problems into MinIO & PostgreSQL");
+            }
             warn!(
                 error = %err,
                 "failed syncing problems to MinIO on startup (is MinIO running on :9000?)"
             );
         }
+    }
+
+    if seed_only {
+        info!("seed completed cleanly (--seed mode)");
+        return Ok(());
     }
 
     let addr = config.bind_addr.clone();

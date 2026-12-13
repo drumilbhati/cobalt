@@ -14,12 +14,14 @@ use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
 };
+use cobalt_lsp::{uri_to_path, LspManager, LspServerStatus};
 use cobalt_protocol::{
     AuthSession, OAuthProvider, ProblemLanguageOption, ProblemManifest, ProblemSummary,
 };
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{
-    AuthHandler, CatalogHandler, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel,
+    AuthHandler, CatalogHandler, LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler,
+    WorkspaceViewModel,
 };
 use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
 use cobalt_workspace::{copy_template_dir, ProblemWorkspace};
@@ -120,6 +122,7 @@ struct AppCatalogHandler {
     client: Option<ControlPlaneClient>,
     runtime: Arc<Runtime>,
     workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
+    lsp: LspManager,
 }
 
 impl CatalogHandler for AppCatalogHandler {
@@ -191,6 +194,8 @@ impl CatalogHandler for AppCatalogHandler {
         if let Some(brief) = shared_brief_override {
             model.brief_markdown = brief;
         }
+        self.lsp
+            .register_workspace(&model.workspace_id, workspace.root());
         self.workspaces
             .lock()
             .expect("workspace registry poisoned")
@@ -202,6 +207,7 @@ impl CatalogHandler for AppCatalogHandler {
 struct AppWorkspaceHandler {
     runtime: Arc<Runtime>,
     workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
+    lsp: LspManager,
 }
 
 impl AppWorkspaceHandler {
@@ -270,6 +276,121 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             duration_ms: run.duration_ms,
         })
     }
+
+    fn lsp_open_document(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        text: &str,
+    ) -> LspStatusSnapshot {
+        let _guard = self.runtime.enter();
+        map_lsp_status(
+            self.lsp
+                .open_document(workspace_id, rel_path, text.to_string()),
+        )
+    }
+
+    fn lsp_change_document(&self, workspace_id: &str, rel_path: &str, text: &str) {
+        let lsp = self.lsp.clone();
+        let ws_id = workspace_id.to_string();
+        let rel = rel_path.to_string();
+        let body = text.to_string();
+        self.runtime.spawn(async move {
+            lsp.change_document(&ws_id, &rel, body).await;
+        });
+    }
+
+    fn lsp_close_document(&self, workspace_id: &str, rel_path: &str) {
+        let lsp = self.lsp.clone();
+        let ws_id = workspace_id.to_string();
+        let rel = rel_path.to_string();
+        self.runtime.spawn(async move {
+            lsp.close_document(&ws_id, &rel).await;
+        });
+    }
+
+    fn lsp_status(&self, workspace_id: &str, rel_path: &str) -> LspStatusSnapshot {
+        map_lsp_status(self.lsp.status_for_file(workspace_id, rel_path))
+    }
+
+    fn lsp_completions(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        position: lsp_types::Position,
+        text: &str,
+        trigger_char: Option<String>,
+    ) -> std::result::Result<Vec<lsp_types::CompletionItem>, String> {
+        self.runtime
+            .block_on(self.lsp.completions(
+                workspace_id,
+                rel_path,
+                position,
+                Some(text.to_string()),
+                trigger_char,
+            ))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn lsp_hover(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        position: lsp_types::Position,
+    ) -> std::result::Result<Option<lsp_types::Hover>, String> {
+        self.runtime
+            .block_on(self.lsp.hover(workspace_id, rel_path, position))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn lsp_definition(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        position: lsp_types::Position,
+    ) -> std::result::Result<Vec<lsp_types::LocationLink>, String> {
+        self.runtime
+            .block_on(self.lsp.definition(workspace_id, rel_path, position))
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn lsp_diagnostics(&self, workspace_id: &str, rel_path: &str) -> Vec<lsp_types::Diagnostic> {
+        self.lsp.diagnostics(workspace_id, rel_path)
+    }
+
+    fn resolve_workspace_uri(&self, workspace_id: &str, uri: &str) -> Option<String> {
+        let ws = self.get_workspace(workspace_id).ok()?;
+        let parsed = uri.parse::<lsp_types::Uri>().ok()?;
+        let file_path = uri_to_path(&parsed)?;
+        let root = ws
+            .root()
+            .canonicalize()
+            .unwrap_or_else(|_| ws.root().to_path_buf());
+        let canonical = file_path.canonicalize().unwrap_or(file_path);
+        let rel = canonical.strip_prefix(&root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+fn map_lsp_status(status: LspServerStatus) -> LspStatusSnapshot {
+    let label = status.short_label();
+    match status {
+        LspServerStatus::Ready { .. } => LspStatusSnapshot {
+            label,
+            ready: true,
+            hint: None,
+        },
+        LspServerStatus::NotInstalled { hint, .. } => LspStatusSnapshot {
+            label,
+            ready: false,
+            hint: Some(hint),
+        },
+        _ => LspStatusSnapshot {
+            label,
+            ready: false,
+            hint: None,
+        },
+    }
 }
 
 fn build_workspace_view_model(
@@ -288,7 +409,10 @@ fn build_workspace_view_model(
         .map(|p| p.display().to_string())
         .collect();
 
-    let source_exts = [".rs", ".py", ".go", ".ts", ".js", ".java", ".cpp"];
+    let source_exts = [
+        ".rs", ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".cpp", ".cc", ".c", ".java", ".cs",
+        ".kt", ".swift", ".rb", ".php",
+    ];
     let is_source_file = |f: &str| source_exts.iter().any(|ext| f.ends_with(ext));
 
     let active_file = files
@@ -432,16 +556,19 @@ fn main() -> Result<()> {
     };
 
     let workspaces = Arc::new(Mutex::new(HashMap::new()));
+    let lsp = LspManager::new();
 
     let catalog_handler = Arc::new(AppCatalogHandler {
         client: api_url.as_ref().map(ControlPlaneClient::new),
         runtime: runtime.clone(),
         workspaces: workspaces.clone(),
+        lsp: lsp.clone(),
     });
 
     let workspace_handler = Arc::new(AppWorkspaceHandler {
         runtime: runtime.clone(),
         workspaces,
+        lsp,
     });
 
     let auth_handler = Arc::new(AppAuthHandler {

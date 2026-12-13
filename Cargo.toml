@@ -5,6 +5,7 @@ members = [
     "crates/cobalt-auth",
     "crates/cobalt-api",
     "crates/cobalt-agent",
+    "crates/cobalt-lsp",
     "crates/cobalt-workspace",
     "crates/cobalt-provenance",
     "crates/cobalt-ui",
@@ -23,19 +24,32 @@ async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 flate2 = "1.1"
 gpui-kit = { version = "0.13.0", features = [
-    "tree-sitter-rust",
-    "tree-sitter-python",
-    "tree-sitter-go",
-    "tree-sitter-typescript",
-    "tree-sitter-tsx",
-    "tree-sitter-javascript",
-    "tree-sitter-toml",
-    "tree-sitter-markdown",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-csharp",
     "tree-sitter-diff",
+    "tree-sitter-go",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-kotlin",
+    "tree-sitter-markdown",
+    "tree-sitter-php",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
 ] }
 hex = "0.4"
 hmac = "0.12"
+lsp-types = "0.97.0"
 notify = "8.0"
+portable-pty = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -45,4 +59,6 @@ tokio = { version = "1.43", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2.5"
 uuid = { version = "1.12", features = ["v4", "serde"] }
+vt100 = "0.15"
