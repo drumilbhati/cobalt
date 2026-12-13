@@ -668,8 +668,8 @@ impl CatalogView {
                             .ghost()
                             .rounded(radius::SM)
                             .label("Sign Out")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                let cb = cx.entity().read(cx).on_sign_out.clone();
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cb = this.on_sign_out.clone();
                                 cx.defer(move |cx| (cb)(cx));
                             })),
                     ),
