@@ -25,10 +25,12 @@ pub struct ControlPlaneAuthBackend {
 impl ControlPlaneAuthBackend {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        Self {
-            base_url,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { base_url, http }
     }
 
     pub fn base_url(&self) -> &str {

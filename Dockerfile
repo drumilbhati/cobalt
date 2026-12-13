@@ -17,7 +17,6 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=builder /app/target/release/cobalt-control-plane /usr/local/bin/cobalt-control-plane
 
-ENV BIND_ADDR=0.0.0.0:8080
 EXPOSE 8080
 
 CMD ["cobalt-control-plane"]
