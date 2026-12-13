@@ -1016,7 +1016,7 @@ fn main() -> Result<()> {
                     option_env!("COBALT_API_URL")
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("http://127.0.0.1:8080")
+                        .unwrap_or("https://cobalt-wajc.onrender.com")
                         .to_string()
                 }),
         )
