@@ -1025,6 +1025,7 @@ dependencies = [
  "cobalt-provenance",
  "cobalt-ui",
  "cobalt-workspace",
+ "embed-resource",
  "hex",
  "lsp-types",
  "serde_json",

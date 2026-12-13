@@ -3,6 +3,7 @@ name = "cobalt-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [package.metadata.packager]
 product-name = "Cobalt"
@@ -15,6 +16,9 @@ icons = [
 
 [package.metadata.packager.macos]
 info-plist-path = "assets/Info.plist"
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [dependencies]
 anyhow.workspace = true

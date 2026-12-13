@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cobalt
+Comment=AI-Assisted Coding Assessment & Practice Platform
+Exec=cobalt-app
+Icon=cobalt
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=cobalt-app
