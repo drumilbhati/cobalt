@@ -1012,7 +1012,13 @@ fn main() -> Result<()> {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
+                .unwrap_or_else(|| {
+                    option_env!("COBALT_API_URL")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("http://127.0.0.1:8080")
+                        .to_string()
+                }),
         )
     };
 

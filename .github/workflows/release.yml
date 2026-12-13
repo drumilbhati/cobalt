@@ -51,6 +51,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary (`cobalt-app`)
+        env:
+          COBALT_API_URL: ${{ vars.COBALT_API_URL }}
         run: cargo build --release --locked -p cobalt-app
 
       - name: Package macOS .dmg and .app bundle

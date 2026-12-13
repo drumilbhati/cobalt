@@ -1,0 +1,9 @@
+target/
+node_modules/
+.git/
+.neon/
+.cobalt-local/
+.env
+.env.*
+!.env.example
+dist/

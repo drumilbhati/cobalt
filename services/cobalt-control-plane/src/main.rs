@@ -8,6 +8,7 @@ mod routes;
 mod storage;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::postgres::PgPoolOptions;
@@ -28,18 +29,32 @@ async fn main() -> Result<()> {
         .init();
 
     let config = AppConfig::from_env()?;
-    info!("connecting to PostgreSQL...");
-    let pool = PgPoolOptions::new()
-        .max_connections(10)
-        .connect(&config.database_url)
-        .await
-        .context("failed to connect to PostgreSQL (is `docker-compose up -d` running?)")?;
-
     info!("running PostgreSQL migrations...");
+    let migration_url = config
+        .database_url_unpooled
+        .as_deref()
+        .unwrap_or(&config.database_url);
+    let migration_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(20))
+        .connect(migration_url)
+        .await
+        .context("failed to connect to PostgreSQL for migrations")?;
     sqlx::migrate!("./migrations")
-        .run(&pool)
+        .run(&migration_pool)
         .await
         .context("failed to apply database migrations")?;
+    migration_pool.close().await;
+
+    info!("connecting to PostgreSQL pool...");
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .acquire_timeout(Duration::from_secs(15))
+        .idle_timeout(Duration::from_secs(60))
+        .test_before_acquire(true)
+        .connect(&config.database_url)
+        .await
+        .context("failed to connect to PostgreSQL (check DATABASE_URL in .env.local or .env)")?;
 
     let http = reqwest::Client::new();
     let storage = MinioStore::new(config.minio.clone(), http.clone());
