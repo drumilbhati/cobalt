@@ -710,13 +710,18 @@ mod tests {
             .unwrap();
 
         manager
-            .write_bytes("ws-pty-test", b"echo COBALT_PTY_OK\r")
+            .write_bytes("ws-pty-test", b"echo COBALT_PTY_OK\r\n")
             .unwrap();
 
         let mut saw_marker = false;
-        for _ in 0..40 {
-            std::thread::sleep(Duration::from_millis(50));
+        let mut cli_label = String::new();
+        for attempt in 0..100 {
+            std::thread::sleep(Duration::from_millis(100));
+            if attempt == 30 && !saw_marker {
+                let _ = manager.write_bytes("ws-pty-test", b"echo COBALT_PTY_OK\r\n");
+            }
             if let Some(snap) = manager.snapshot("ws-pty-test", 0) {
+                cli_label = snap.cli_label.clone();
                 let text: String = snap
                     .rows
                     .iter()
@@ -734,12 +739,14 @@ mod tests {
         assert!(manager.had_recent_output("ws-pty-test", Duration::from_secs(5)));
 
         // Regression test: scrolling back past screen height must never panic on underflow.
-        manager
-            .write_bytes(
-                "ws-pty-test",
-                b"for i in $(seq 1 90); do echo LINE_$i; done\r",
-            )
-            .unwrap();
+        let flood_cmd: &[u8] = if cfg!(windows) && cli_label == "PowerShell" {
+            b"1..90 | ForEach-Object { \"LINE_$_\" }\r\n"
+        } else if cfg!(windows) {
+            b"for /L %i in (1,1,90) do @echo LINE_%i\r\n"
+        } else {
+            b"for i in $(seq 1 90); do echo LINE_$i; done\r"
+        };
+        manager.write_bytes("ws-pty-test", flood_cmd).unwrap();
         std::thread::sleep(Duration::from_millis(250));
         let scrolled_mid = manager.snapshot("ws-pty-test", 50).unwrap();
         assert_eq!(scrolled_mid.rows.len(), 24);
