@@ -9,8 +9,7 @@
 //!   - Center Pane (`52%`): single-row file tabs, `Code` / `Diff` view toggle,
 //!     Tree-sitter `Editor` / split `Diff`, and collapsible public test console.
 //!   - Right Agent Pane (`28%`, min `320px`, collapsible): live embedded PTY
-//!     `Terminal` (`claude`/`codex`/`gemini`/`zsh`) & structured `ACP` transcript
-//!     with collapsible tool-call/diff rows + bottom-pinned prompt input.
+//!     `AI Terminal` (`claude`/`codex`/`gemini`/`aider`/`zsh`).
 //! - Bottom Status Bar (`24px`): active local agent with `6px` dot, LSP & cursor
 //!   metadata, provenance recording indicator, and tabular diff summary (`+A -D`).
 
@@ -25,7 +24,7 @@ use gpui_kit::component::{
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
     input::{
         CompletionMenuOptions, CompletionProvider, DefinitionProvider, Editor, EditorState,
-        GutterStyle, HoverProvider, Input, InputEvent, InputState, Rope, RopeExt as _, TabSize,
+        GutterStyle, HoverProvider, InputEvent, Rope, RopeExt as _, TabSize,
     },
     list::ListItem,
     resizable::{h_resizable, resizable_panel, v_resizable},
@@ -59,19 +58,6 @@ enum LeftRailTab {
 enum CenterMode {
     Code,
     Diff,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RightPaneTab {
-    Terminal,
-    Acp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AcpRowKind {
-    Turn { role: &'static str, body: String },
-    ToolCall { title: String, detail: String },
-    DiffChunk { title: String, detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,16 +167,11 @@ pub struct WorkspaceView {
     active_file: String,
     diff_state: Entity<DiffState>,
     terminal_view: Entity<TerminalView>,
-    acp_prompt_input: Entity<InputState>,
-    _acp_input_sub: Subscription,
-    expanded_acp_rows: HashSet<usize>,
-    acp_turn_counter: usize,
     has_diff_files: bool,
     diff_stats: DiffStats,
     diff_mode: DiffMode,
     left_tab: LeftRailTab,
     center_mode: CenterMode,
-    right_tab: RightPaneTab,
     show_explorer: bool,
     show_console: bool,
     show_inspector: bool,
@@ -201,7 +182,6 @@ pub struct WorkspaceView {
     _diff_task: Option<Task<()>>,
     _lsp_poll_task: Option<Task<()>>,
     _test_task: Option<Task<()>>,
-    _acp_task: Option<Task<()>>,
     on_back_to_catalog: BackToCatalogCallback,
     on_sign_out: SignOutCallback,
 }
@@ -219,20 +199,6 @@ impl WorkspaceView {
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
         let terminal_view = cx.new(|cx| TerminalView::new(workspace_handler.clone(), cx));
-        let acp_prompt_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Ask local ACP agent..."));
-        let acp_input_sub = cx.subscribe_in(
-            &acp_prompt_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    this.handle_send_acp_prompt(window, cx);
-                }
-                InputEvent::Focus | InputEvent::Blur | InputEvent::Change => {
-                    cx.notify();
-                }
-            },
-        );
 
         let mut view = Self {
             model: WorkspaceViewModel::default(),
@@ -244,10 +210,6 @@ impl WorkspaceView {
             active_file: String::new(),
             diff_state,
             terminal_view,
-            acp_prompt_input,
-            _acp_input_sub: acp_input_sub,
-            expanded_acp_rows: HashSet::new(),
-            acp_turn_counter: 0,
             has_diff_files: false,
             diff_stats: DiffStats {
                 files: 0,
@@ -257,7 +219,6 @@ impl WorkspaceView {
             diff_mode: DiffMode::Split,
             left_tab: LeftRailTab::Files,
             center_mode: CenterMode::Code,
-            right_tab: RightPaneTab::Terminal,
             show_explorer: true,
             show_console: false,
             show_inspector: true,
@@ -268,7 +229,6 @@ impl WorkspaceView {
             _diff_task: None,
             _lsp_poll_task: None,
             _test_task: None,
-            _acp_task: None,
             on_back_to_catalog,
             on_sign_out,
         };
@@ -291,8 +251,6 @@ impl WorkspaceView {
         self.open_tabs.clear();
         self.last_test_run = None;
         self.running_tests = false;
-        self.expanded_acp_rows.clear();
-        self.acp_turn_counter = 0;
 
         let tree_items = build_file_tree(&model.files);
         self.tree_state.update(cx, |tree, cx| {
@@ -786,44 +744,6 @@ impl WorkspaceView {
                             output: err,
                             duration_ms: 0,
                         });
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn handle_send_acp_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.acp_prompt_input.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
-            return;
-        }
-        self.acp_turn_counter += 1;
-        let turn_id = format!("turn-{}", self.acp_turn_counter);
-        self.model.agent_transcript.push(format!("user: {prompt}"));
-        self.acp_prompt_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
-        cx.notify();
-
-        let handler = self.workspace_handler.clone();
-        let ws_id = self.model.workspace_id.clone();
-        self._acp_task = Some(cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { handler.send_acp_prompt(&ws_id, &turn_id, &prompt) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match res {
-                    Ok(entries) => {
-                        for line in entries {
-                            this.model.agent_transcript.push(line);
-                        }
-                    }
-                    Err(err) => {
-                        this.model
-                            .agent_transcript
-                            .push(format!("tool: acp_error | {err}"));
                     }
                 }
                 cx.notify();
@@ -1589,11 +1509,6 @@ impl WorkspaceView {
     }
 
     fn render_right_agent_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let right_idx = match self.right_tab {
-            RightPaneTab::Terminal => 0,
-            RightPaneTab::Acp => 1,
-        };
-
         div()
             .v_flex()
             .size_full()
@@ -1607,210 +1522,35 @@ impl WorkspaceView {
                     .h_flex()
                     .w_full()
                     .h(layout::PANEL_HEADER_H)
-                    .px(space::S2)
+                    .px(space::S3)
                     .justify_between()
                     .items_center()
                     .bg(colors::bg_chrome())
                     .border_b_1()
                     .border_color(colors::border_subtle())
                     .child(
-                        TabBar::new("cobalt-right-tabs")
-                            .small()
-                            .underline()
-                            .selected_index(right_idx)
-                            .child(Tab::new().label("AI Terminal"))
-                            .child(Tab::new().label("ACP Transcript"))
-                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                this.right_tab = if *idx == 0 {
-                                    RightPaneTab::Terminal
-                                } else {
-                                    RightPaneTab::Acp
-                                };
-                                if this.right_tab == RightPaneTab::Terminal {
-                                    let focus = this.terminal_view.read(cx).focus_handle();
-                                    window.focus(&focus, cx);
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(type_scale::CONTROL)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::text_primary())
+                            .child("AI Terminal"),
                     )
                     .child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(type_scale::META)
                             .text_color(colors::text_muted())
-                            .child(match self.right_tab {
-                                RightPaneTab::Terminal => "PTY",
-                                RightPaneTab::Acp => "JSON-RPC",
-                            }),
+                            .child("PTY"),
                     ),
             )
-            .child(match self.right_tab {
-                RightPaneTab::Terminal => div()
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.terminal_view.clone())
-                    .into_any_element(),
-                RightPaneTab::Acp => self.render_acp_panel(cx).into_any_element(),
-            })
-    }
-
-    fn render_acp_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = parse_acp_rows(&self.model.agent_transcript);
-
-        div()
-            .v_flex()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(colors::bg_workspace())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .when(rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .p(space::S4)
-                                .text_size(type_scale::CONTROL)
-                                .text_color(colors::text_muted())
-                                .child(
-                                    "No ACP turns recorded. Switch to AI Terminal to run your local CLI (`claude`, `codex`, `gemini`) or enter a structured prompt below.",
-                                ),
-                        )
-                    })
-                    .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                        self.render_acp_row(ix, row, cx)
-                    })),
+                    .child(self.terminal_view.clone()),
             )
-            .child(
-                // Compact prompt input pinned cleanly to the bottom
-                div()
-                    .h_flex()
-                    .w_full()
-                    .p(space::S2)
-                    .gap(space::S2)
-                    .items_center()
-                    .bg(colors::bg_chrome())
-                    .border_t_1()
-                    .border_color(colors::border_subtle())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.acp_prompt_input).small()),
-                    )
-                    .child(
-                        Button::new("send-acp-prompt")
-                            .xsmall()
-                            .primary()
-                            .rounded(radius::SM)
-                            .label("Send")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.handle_send_acp_prompt(window, cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn render_acp_row(&self, ix: usize, row: AcpRowKind, cx: &mut Context<Self>) -> AnyElement {
-        match row {
-            AcpRowKind::Turn { role, body } => div()
-                .v_flex()
-                .w_full()
-                .px(space::S3)
-                .py(space::S2)
-                .gap(space::S1)
-                .border_b_1()
-                .border_color(colors::border_subtle())
-                .bg(if role == "you" {
-                    colors::bg_elevated()
-                } else {
-                    colors::bg_workspace()
-                })
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(type_scale::META)
-                        .text_color(if role == "you" {
-                            colors::accent()
-                        } else {
-                            colors::text_muted()
-                        })
-                        .child(role),
-                )
-                .child(
-                    div()
-                        .text_size(type_scale::BODY)
-                        .text_color(colors::text_primary())
-                        .child(body),
-                )
-                .into_any_element(),
-            AcpRowKind::ToolCall { title, detail } | AcpRowKind::DiffChunk { title, detail } => {
-                let expanded = self.expanded_acp_rows.contains(&ix);
-                let chevron = if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                };
-                div()
-                    .id(SharedString::from(format!("acp-collapsible-{ix}")))
-                    .v_flex()
-                    .w_full()
-                    .border_b_1()
-                    .border_color(colors::border_subtle())
-                    .bg(colors::bg_chrome())
-                    .child(
-                        div()
-                            .h_flex()
-                            .w_full()
-                            .px(space::S3)
-                            .py(space::S1)
-                            .gap(space::S2)
-                            .items_center()
-                            .hover(|s| s.bg(colors::bg_hover()))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded_acp_rows.remove(&ix) {
-                                        this.expanded_acp_rows.insert(ix);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                Icon::from(chevron)
-                                    .size_3p5()
-                                    .text_color(colors::text_muted()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(type_scale::META)
-                                    .text_color(colors::text_secondary())
-                                    .child(title),
-                            ),
-                    )
-                    .when(expanded, |el| {
-                        el.child(
-                            div()
-                                .px(space::S3)
-                                .py(space::S2)
-                                .bg(colors::bg_elevated())
-                                .border_t_1()
-                                .border_color(colors::border_subtle())
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(type_scale::META)
-                                .text_color(colors::text_secondary())
-                                .child(detail),
-                        )
-                    })
-                    .into_any_element()
-            }
-        }
     }
 
     fn render_status_bar(&self, cx: &App) -> impl IntoElement {
@@ -1834,10 +1574,7 @@ impl WorkspaceView {
             None => ("Ln 1, Col 1".to_string(), (0, 0)),
         };
 
-        let (agent_label, agent_running, agent_err) = match self.right_tab {
-            RightPaneTab::Terminal => self.terminal_view.read(cx).status_summary(),
-            RightPaneTab::Acp => ("agy-acp".to_string(), false, false),
-        };
+        let (agent_label, agent_running, agent_err) = self.terminal_view.read(cx).status_summary();
         let agent_dot = if agent_err {
             colors::error()
         } else if agent_running {
@@ -2034,37 +1771,6 @@ fn compute_diff_stats(patch: &str) -> DiffStats {
     }
 }
 
-fn parse_acp_rows(transcript: &[String]) -> Vec<AcpRowKind> {
-    transcript
-        .iter()
-        .map(|entry| {
-            if let Some(rest) = entry.strip_prefix("user:") {
-                AcpRowKind::Turn {
-                    role: "you",
-                    body: rest.trim().to_string(),
-                }
-            } else if let Some(rest) = entry.strip_prefix("tool:") {
-                let (title, detail) = rest
-                    .split_once('|')
-                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-                    .unwrap_or_else(|| ("tool_call".to_string(), rest.trim().to_string()));
-                AcpRowKind::ToolCall { title, detail }
-            } else if let Some(rest) = entry.strip_prefix("diff:") {
-                let (title, detail) = rest
-                    .split_once('|')
-                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-                    .unwrap_or_else(|| ("diff_proposal".to_string(), rest.trim().to_string()));
-                AcpRowKind::DiffChunk { title, detail }
-            } else {
-                AcpRowKind::Turn {
-                    role: "agent",
-                    body: entry.clone(),
-                }
-            }
-        })
-        .collect()
-}
-
 fn tree_sitter_language_for_path(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".rs") {
@@ -2198,8 +1904,7 @@ fn tree_nodes_to_items(node: &TreeFolderNode, prefix: &str) -> Vec<TreeItem> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_file_tree, compute_diff_stats, parse_acp_rows, tab_size_for_path,
-        tree_sitter_language_for_path, AcpRowKind,
+        build_file_tree, compute_diff_stats, tab_size_for_path, tree_sitter_language_for_path,
     };
 
     #[test]
@@ -2240,7 +1945,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_diff_stats_and_parses_acp_rows() {
+    fn computes_diff_stats_from_unified_patch() {
         let patch = "\
 --- a/src/clock.rs
 +++ b/src/clock.rs
@@ -2253,16 +1958,5 @@ mod tests {
         assert_eq!(stats.files, 1);
         assert_eq!(stats.added, 2);
         assert_eq!(stats.removed, 1);
-
-        let rows = parse_acp_rows(&[
-            "user: fix clock".to_string(),
-            "tool: read_file | src/clock.rs".to_string(),
-            "diff: src/clock.rs | +2 -1".to_string(),
-            "Applied fix.".to_string(),
-        ]);
-        assert!(matches!(rows[0], AcpRowKind::Turn { role: "you", .. }));
-        assert!(matches!(rows[1], AcpRowKind::ToolCall { .. }));
-        assert!(matches!(rows[2], AcpRowKind::DiffChunk { .. }));
-        assert!(matches!(rows[3], AcpRowKind::Turn { role: "agent", .. }));
     }
 }

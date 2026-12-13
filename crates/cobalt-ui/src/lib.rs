@@ -219,17 +219,6 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
     fn poll_workspace_changes(&self, _workspace_id: &str) -> WorkspaceChangesDto {
         WorkspaceChangesDto::default()
     }
-
-    fn send_acp_prompt(
-        &self,
-        _workspace_id: &str,
-        _turn_id: &str,
-        _prompt: &str,
-    ) -> Result<Vec<String>, String> {
-        Ok(vec![
-            "Prompt queued locally. Connect an ACP agent binary or switch to AI Terminal for direct CLI execution.".to_string(),
-        ])
-    }
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
@@ -244,7 +233,6 @@ pub struct WorkspaceViewModel {
     pub active_file: String,
     pub active_file_content: String,
     pub unified_diff: String,
-    pub agent_transcript: Vec<String>,
     pub provenance_summary: String,
 }
 

@@ -60,10 +60,6 @@ impl TerminalView {
         }
     }
 
-    pub fn focus_handle(&self) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-
     /// Returns `(label, is_running, has_error)` for the status bar indicator.
     pub fn status_summary(&self) -> (String, bool, bool) {
         let label = self

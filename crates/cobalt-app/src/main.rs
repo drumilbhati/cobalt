@@ -607,9 +607,6 @@ fn build_workspace_view_model(
         active_file,
         active_file_content,
         unified_diff,
-        agent_transcript: vec![
-            "[ACP] Ready to connect to local agent (agy-acp / mock-acp-agent).".to_string(),
-        ],
         provenance_summary: format!(
             "Provenance active • {} events • base {}",
             provenance.events().len(),

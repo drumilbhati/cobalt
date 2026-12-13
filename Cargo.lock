@@ -992,14 +992,9 @@ name = "cobalt-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "portable-pty",
- "serde",
- "serde_json",
  "tempfile",
- "tokio",
  "tracing",
- "uuid",
  "vt100",
 ]
 
