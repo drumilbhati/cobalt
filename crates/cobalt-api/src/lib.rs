@@ -2,7 +2,9 @@
 
 use anyhow::{bail, Context, Result};
 use cobalt_protocol::{
-    AssessmentSession, CreateSessionRequest, ProblemSummary, SessionBundleResponse,
+    ArchiveBundleKind, ArchiveBundleResponse, AssessmentSession, CreateSessionRequest,
+    ProblemSummary, SaveSolutionArchiveRequest, SaveStarterArchiveRequest, SavedWorkspaceSummary,
+    SessionBundleResponse,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -102,6 +104,109 @@ impl ControlPlaneClient {
         resp.json::<SessionBundleResponse>()
             .await
             .context("failed parsing SessionBundleResponse")
+    }
+
+    /// Lists all user-generated & solved workspaces archived in MinIO via `GET /v1/archive`.
+    pub async fn list_archive(&self, access_token: &str) -> Result<Vec<SavedWorkspaceSummary>> {
+        let url = format!("{}/v1/archive", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+
+        resp.json::<Vec<SavedWorkspaceSummary>>()
+            .await
+            .context("failed parsing SavedWorkspaceSummary list")
+    }
+
+    /// Uploads a newly AI-scaffolded starter `.tar.gz` bundle to MinIO via Control Plane.
+    pub async fn save_starter_archive(
+        &self,
+        access_token: &str,
+        body: &SaveStarterArchiveRequest,
+    ) -> Result<SavedWorkspaceSummary> {
+        let url = format!("{}/v1/archive/starter", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+
+        resp.json::<SavedWorkspaceSummary>()
+            .await
+            .context("failed parsing SavedWorkspaceSummary")
+    }
+
+    /// Uploads the user's solved workspace archive, `.patch`, and provenance log to MinIO.
+    pub async fn save_solution_archive(
+        &self,
+        access_token: &str,
+        workspace_id: Uuid,
+        body: &SaveSolutionArchiveRequest,
+    ) -> Result<SavedWorkspaceSummary> {
+        let url = format!("{}/v1/archive/{workspace_id}/solution", self.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+
+        resp.json::<SavedWorkspaceSummary>()
+            .await
+            .context("failed parsing SavedWorkspaceSummary")
+    }
+
+    /// Retrieves a pre-signed MinIO download URL for either the `starter` or `solution` archive.
+    pub async fn get_archive_bundle(
+        &self,
+        access_token: &str,
+        workspace_id: Uuid,
+        kind: ArchiveBundleKind,
+    ) -> Result<ArchiveBundleResponse> {
+        let kind_str = match kind {
+            ArchiveBundleKind::Starter => "starter",
+            ArchiveBundleKind::Solution => "solution",
+        };
+        let url = format!(
+            "{}/v1/archive/{workspace_id}/bundle?kind={kind_str}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .with_context(|| format!("failed contacting {url}"))?;
+
+        if !resp.status().is_success() {
+            bail!("{}", extract_error(resp).await);
+        }
+
+        resp.json::<ArchiveBundleResponse>()
+            .await
+            .context("failed parsing ArchiveBundleResponse")
     }
 
     /// Downloads raw `.tar.gz` bundle bytes directly from MinIO using the pre-signed URL.

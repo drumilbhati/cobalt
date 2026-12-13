@@ -5,6 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod topics;
+pub use topics::{default_topics, TopicDefinition, SUPPORTED_DIFFICULTIES, SUPPORTED_LANGUAGES};
+
 /// Problem archetypes supported by Cobalt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,6 +284,67 @@ impl ScoreBreakdown {
             total,
         }
     }
+}
+
+/// Which archive artifact is being uploaded or retrieved from MinIO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveBundleKind {
+    Starter,
+    Solution,
+}
+
+/// Request sent to `POST /v1/archive/starter` once a local AI CLI finishes scaffolding a topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveStarterArchiveRequest {
+    pub workspace_id: Uuid,
+    pub topic_slug: String,
+    pub topic_category: String,
+    pub title: String,
+    pub language: String,
+    pub difficulty: String,
+    pub generator_cli: String,
+    pub base_commit_sha: String,
+    pub starter_bundle_base64: String,
+}
+
+/// Request sent to `POST /v1/archive/{id}/solution` when the candidate saves/submits their solution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SaveSolutionArchiveRequest {
+    pub unified_patch: String,
+    pub patch_sha256: String,
+    pub solution_bundle_base64: String,
+    pub provenance: SignedProvenanceLog,
+    pub tests_passed: Option<bool>,
+}
+
+/// Summary row returned by `GET /v1/archive` for user-generated & solved workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWorkspaceSummary {
+    pub id: Uuid,
+    pub topic_slug: String,
+    pub topic_category: String,
+    pub title: String,
+    pub language: String,
+    pub difficulty: String,
+    pub generator_cli: String,
+    pub base_commit_sha: String,
+    pub status: String,
+    pub tests_passed: Option<bool>,
+    pub unified_patch: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Pre-signed MinIO download response returned by `GET /v1/archive/{id}/bundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveBundleResponse {
+    pub workspace_id: Uuid,
+    pub kind: ArchiveBundleKind,
+    pub download_url: String,
+    pub sha256_hex: String,
+    pub base_commit_sha: String,
+    pub unified_patch: Option<String>,
 }
 
 #[cfg(test)]

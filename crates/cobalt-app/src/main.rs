@@ -1,24 +1,32 @@
 //! Cobalt Desktop Client entry point.
 //!
-//! Restores any active Cobalt platform session (or launches on the dark-themed
-//! Auth screen), loads the Problem Catalog from PostgreSQL/Control Plane,
-//! downloads and verifies problem `.tar.gz` bundles from MinIO, and launches
-//! the GPUI shell.
+//! Restores any active Cobalt platform session (or launches on the Auth screen),
+//! lets users pick engineering topics for their local AI CLI (`claude`, `codex`,
+//! `gemini`, `aider`, etc.) to scaffold live inside isolated Git workspaces,
+//! archives starter & solution `.tar.gz` bundles in MinIO + PostgreSQL, and
+//! runs the GPUI workstation.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+mod archive_store;
+
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use cobalt_agent::pty::{PtyManager, TerminalColor, TerminalSnapshot};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use cobalt_agent::pty::{
+    build_scaffold_prompt, PtyManager, ScaffoldPromptSpec, TerminalColor, TerminalSnapshot,
+    SCAFFOLD_TRIGGER_LINE,
+};
 use cobalt_api::ControlPlaneClient;
 use cobalt_auth::{
     AuthManager, ControlPlaneAuthBackend, FileTokenStore, LocalDevAuthBackend, TokenStore,
 };
 use cobalt_lsp::{uri_to_path, LspManager, LspServerStatus};
 use cobalt_protocol::{
-    AuthSession, OAuthProvider, ProblemLanguageOption, ProblemManifest, ProblemSummary,
+    ArchiveBundleKind, AuthSession, OAuthProvider, ProblemArchetype, SaveSolutionArchiveRequest,
+    SaveStarterArchiveRequest, SavedWorkspaceSummary, TopicDefinition,
 };
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{
@@ -26,8 +34,10 @@ use cobalt_ui::{
     TerminalColorDto, TerminalRowDto, TerminalSnapshotDto, TerminalSpanDto, WorkspaceChangesDto,
     WorkspaceHandler, WorkspaceViewModel,
 };
-use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
-use cobalt_workspace::{copy_template_dir, ProblemWorkspace, WorkspaceWatcher};
+use cobalt_workspace::bundle::{
+    default_workspace_cache_root, hydrate_from_tar_gz, hydrate_solution_archive, pack_dir_to_tar_gz,
+};
+use cobalt_workspace::{ProblemWorkspace, WorkspaceWatcher};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
@@ -54,7 +64,7 @@ impl AppAuthHandler {
 impl AuthHandler for AppAuthHandler {
     fn backend_label(&self) -> String {
         match &self.api_url {
-            Some(url) => format!("Control Plane: {url} (OAuth 2.0 + PKCE browser loopback)"),
+            Some(url) => format!("Control Plane: {url} (OAuth 2.0 + PKCE + MinIO Archive)"),
             None => "Local Dev mode (COBALT_LOCAL_DEV_AUTH=1)".to_string(),
         }
     }
@@ -122,6 +132,12 @@ impl AuthHandler for AppAuthHandler {
 }
 
 struct LoadedWorkspace {
+    archive_id: Uuid,
+    topic_slug: String,
+    topic_category: String,
+    difficulty: String,
+    generator_cli: String,
+    scaffolding: bool,
     workspace: ProblemWorkspace,
     watcher: Option<WorkspaceWatcher>,
     provenance: ProvenanceEngine,
@@ -132,101 +148,259 @@ struct AppCatalogHandler {
     runtime: Arc<Runtime>,
     workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
+    pty: PtyManager,
 }
 
 impl CatalogHandler for AppCatalogHandler {
-    fn list_problems(
-        &self,
-        access_token: &str,
-    ) -> std::result::Result<Vec<ProblemSummary>, String> {
-        match &self.client {
-            Some(client) => self
-                .runtime
-                .block_on(client.list_problems(access_token))
-                .map_err(|e| format!("{e:#}")),
-            None => list_local_dev_problems().map_err(|e| format!("{e:#}")),
-        }
+    fn list_available_clis(&self) -> Vec<TerminalCliOption> {
+        self.pty
+            .list_clis()
+            .into_iter()
+            .map(|cli| TerminalCliOption {
+                id: cli.id,
+                label: cli.label,
+            })
+            .collect()
     }
 
-    fn start_problem(
+    fn start_topic_scaffold(
         &self,
-        access_token: &str,
-        problem: ProblemSummary,
+        _access_token: &str,
+        topic: TopicDefinition,
         language: String,
+        difficulty: String,
+        generator_cli_id: String,
     ) -> std::result::Result<WorkspaceViewModel, String> {
-        let mut shared_brief_override: Option<String> = None;
-        let (session_id, workspace) = match &self.client {
-            Some(client) => self
-                .runtime
-                .block_on(async {
-                    let session = client
-                        .create_session(access_token, problem.id, &language)
-                        .await?;
-                    let bundle = client.get_session_bundle(access_token, session.id).await?;
-                    let bytes = client.download_bundle_bytes(&bundle.download_url).await?;
-                    let ws = hydrate_from_tar_gz(
-                        session.id,
-                        &bytes,
-                        &bundle.sha256_hex,
-                        &default_workspace_cache_root(),
-                    )?;
-                    Ok::<_, anyhow::Error>((session.id, ws))
-                })
-                .map_err(|e| format!("{e:#}"))?,
-            None => {
-                let slug_root = PathBuf::from("problems").join(&problem.slug);
-                let lang_dir = slug_root.join("languages").join(&language);
-                let source_dir = if lang_dir.join("cobalt.problem.toml").exists() {
-                    if !lang_dir.join("PROBLEM.md").exists()
-                        && slug_root.join("PROBLEM.md").is_file()
-                    {
-                        shared_brief_override =
-                            std::fs::read_to_string(slug_root.join("PROBLEM.md")).ok();
-                    }
-                    lang_dir
-                } else {
-                    slug_root
-                };
-                let session_id = Uuid::new_v4();
-                let cache_dir = default_workspace_cache_root().join(session_id.to_string());
-                copy_template_dir(&source_dir, &cache_dir).map_err(|e| format!("{e:#}"))?;
-                if let Some(ref brief) = shared_brief_override {
-                    let _ = std::fs::write(cache_dir.join("PROBLEM.md"), brief);
-                }
-                let ws = ProblemWorkspace::open(&cache_dir).map_err(|e| format!("{e:#}"))?;
-                (session_id, ws)
-            }
-        };
+        let workspace_uuid = Uuid::new_v4();
+        let workspace_dir = default_workspace_cache_root().join(workspace_uuid.to_string());
+        let archetype_str = archetype_str(topic.archetype);
 
-        let mut model =
-            build_workspace_view_model(session_id, &workspace).map_err(|e| format!("{e:#}"))?;
-        if let Some(brief) = shared_brief_override {
-            model.brief_markdown = brief;
-        }
+        let prompt_md = build_scaffold_prompt(&ScaffoldPromptSpec {
+            topic_slug: &topic.slug,
+            topic_title: &topic.title,
+            topic_category: &topic.category,
+            topic_summary: &topic.summary,
+            archetype: archetype_str,
+            language: &language,
+            difficulty: &difficulty,
+            time_limit_minutes: topic.default_time_limit_minutes,
+        });
+
+        let workspace = ProblemWorkspace::open_scaffolding(
+            &workspace_dir,
+            &topic.slug,
+            &topic.title,
+            topic.archetype,
+            &language,
+            topic.default_time_limit_minutes,
+            &prompt_md,
+        )
+        .map_err(|e| format!("{e:#}"))?;
+
+        let mut model = build_workspace_view_model(
+            workspace_uuid,
+            &workspace,
+            true,
+            generator_cli_id.clone(),
+            Some(SCAFFOLD_TRIGGER_LINE.to_string()),
+        )
+        .map_err(|e| format!("{e:#}"))?;
+        model.brief_markdown = prompt_md;
+
         self.lsp
             .register_workspace(&model.workspace_id, workspace.root());
         let watcher = WorkspaceWatcher::start(workspace.root()).ok();
         let provenance = ProvenanceEngine::new(
-            session_id,
+            workspace_uuid,
             workspace.manifest().id.clone(),
             workspace.base_commit().to_string(),
         );
+
         self.workspaces
             .lock()
             .expect("workspace registry poisoned")
             .insert(
                 model.workspace_id.clone(),
                 LoadedWorkspace {
+                    archive_id: workspace_uuid,
+                    topic_slug: topic.slug,
+                    topic_category: topic.category,
+                    difficulty,
+                    generator_cli: generator_cli_id,
+                    scaffolding: true,
                     workspace,
                     watcher,
                     provenance,
                 },
             );
+
+        Ok(model)
+    }
+
+    fn list_saved_workspaces(
+        &self,
+        access_token: &str,
+    ) -> std::result::Result<Vec<SavedWorkspaceSummary>, String> {
+        if let Some(client) = &self.client {
+            if let Ok(items) = self.runtime.block_on(client.list_archive(access_token)) {
+                return Ok(items);
+            }
+        }
+        Ok(archive_store::load_local_index())
+    }
+
+    fn open_saved_workspace(
+        &self,
+        access_token: &str,
+        archive_id: Uuid,
+        kind: ArchiveBundleKind,
+    ) -> std::result::Result<WorkspaceViewModel, String> {
+        let meta = self
+            .list_saved_workspaces(access_token)?
+            .into_iter()
+            .find(|item| item.id == archive_id);
+
+        let local_ws_id = Uuid::new_v4();
+        let cache_root = default_workspace_cache_root();
+
+        let workspace = match (&self.client, kind) {
+            (Some(client), ArchiveBundleKind::Starter) => {
+                match self.runtime.block_on(async {
+                    let bundle = client
+                        .get_archive_bundle(access_token, archive_id, ArchiveBundleKind::Starter)
+                        .await?;
+                    let bytes = client.download_bundle_bytes(&bundle.download_url).await?;
+                    hydrate_from_tar_gz(local_ws_id, &bytes, &bundle.sha256_hex, &cache_root)
+                }) {
+                    Ok(ws) => ws,
+                    Err(_) => {
+                        let (bytes, sha) = archive_store::read_local_bundle(archive_id, "starter")
+                            .map_err(|e| format!("{e:#}"))?;
+                        hydrate_from_tar_gz(local_ws_id, &bytes, &sha, &cache_root)
+                            .map_err(|e| format!("{e:#}"))?
+                    }
+                }
+            }
+            (Some(client), ArchiveBundleKind::Solution) => {
+                match self.runtime.block_on(async {
+                    let starter_meta = client
+                        .get_archive_bundle(access_token, archive_id, ArchiveBundleKind::Starter)
+                        .await?;
+                    let starter_bytes = client
+                        .download_bundle_bytes(&starter_meta.download_url)
+                        .await?;
+
+                    let sol_meta = client
+                        .get_archive_bundle(access_token, archive_id, ArchiveBundleKind::Solution)
+                        .await?;
+                    let sol_bytes = client.download_bundle_bytes(&sol_meta.download_url).await?;
+
+                    hydrate_solution_archive(
+                        local_ws_id,
+                        &starter_bytes,
+                        &starter_meta.sha256_hex,
+                        &sol_bytes,
+                        &sol_meta.sha256_hex,
+                        &cache_root,
+                    )
+                }) {
+                    Ok(ws) => ws,
+                    Err(_) => {
+                        let (s_bytes, s_sha) =
+                            archive_store::read_local_bundle(archive_id, "starter")
+                                .map_err(|e| format!("{e:#}"))?;
+                        let (sol_bytes, sol_sha) =
+                            archive_store::read_local_bundle(archive_id, "solution")
+                                .map_err(|e| format!("{e:#}"))?;
+                        hydrate_solution_archive(
+                            local_ws_id,
+                            &s_bytes,
+                            &s_sha,
+                            &sol_bytes,
+                            &sol_sha,
+                            &cache_root,
+                        )
+                        .map_err(|e| format!("{e:#}"))?
+                    }
+                }
+            }
+            (None, ArchiveBundleKind::Starter) => {
+                let (bytes, sha) = archive_store::read_local_bundle(archive_id, "starter")
+                    .map_err(|e| format!("{e:#}"))?;
+                hydrate_from_tar_gz(local_ws_id, &bytes, &sha, &cache_root)
+                    .map_err(|e| format!("{e:#}"))?
+            }
+            (None, ArchiveBundleKind::Solution) => {
+                let (s_bytes, s_sha) = archive_store::read_local_bundle(archive_id, "starter")
+                    .map_err(|e| format!("{e:#}"))?;
+                let (sol_bytes, sol_sha) = archive_store::read_local_bundle(archive_id, "solution")
+                    .map_err(|e| format!("{e:#}"))?;
+                hydrate_solution_archive(
+                    local_ws_id,
+                    &s_bytes,
+                    &s_sha,
+                    &sol_bytes,
+                    &sol_sha,
+                    &cache_root,
+                )
+                .map_err(|e| format!("{e:#}"))?
+            }
+        };
+
+        let generator_cli = meta
+            .as_ref()
+            .map(|m| m.generator_cli.clone())
+            .unwrap_or_default();
+        let topic_slug = meta
+            .as_ref()
+            .map(|m| m.topic_slug.clone())
+            .unwrap_or_else(|| workspace.manifest().id.clone());
+        let topic_category = meta
+            .as_ref()
+            .map(|m| m.topic_category.clone())
+            .unwrap_or_else(|| "Archived".to_string());
+        let difficulty = meta
+            .as_ref()
+            .map(|m| m.difficulty.clone())
+            .unwrap_or_else(|| "medium".to_string());
+
+        let model =
+            build_workspace_view_model(local_ws_id, &workspace, false, generator_cli.clone(), None)
+                .map_err(|e| format!("{e:#}"))?;
+
+        self.lsp
+            .register_workspace(&model.workspace_id, workspace.root());
+        let watcher = WorkspaceWatcher::start(workspace.root()).ok();
+        let provenance = ProvenanceEngine::new(
+            local_ws_id,
+            workspace.manifest().id.clone(),
+            workspace.base_commit().to_string(),
+        );
+
+        self.workspaces
+            .lock()
+            .expect("workspace registry poisoned")
+            .insert(
+                model.workspace_id.clone(),
+                LoadedWorkspace {
+                    archive_id,
+                    topic_slug,
+                    topic_category,
+                    difficulty,
+                    generator_cli,
+                    scaffolding: false,
+                    workspace,
+                    watcher,
+                    provenance,
+                },
+            );
+
         Ok(model)
     }
 }
 
 struct AppWorkspaceHandler {
+    client: Option<ControlPlaneClient>,
     runtime: Arc<Runtime>,
     workspaces: Arc<Mutex<HashMap<String, LoadedWorkspace>>>,
     lsp: LspManager,
@@ -476,8 +650,10 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             .map(|w| w.drain_changes())
             .unwrap_or_default();
 
-        for rel in &changes.changed_files {
-            entry.provenance.record_file_edit(rel.clone(), 1, 0, None);
+        if !entry.scaffolding {
+            for rel in &changes.changed_files {
+                entry.provenance.record_file_edit(rel.clone(), 1, 0, None);
+            }
         }
 
         let updated_file_list = if changes.tree_changed {
@@ -496,6 +672,169 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             updated_file_list,
             provenance_summary,
         }
+    }
+
+    fn finalize_scaffold_and_archive(
+        &self,
+        access_token: &str,
+        workspace_id: &str,
+    ) -> std::result::Result<WorkspaceViewModel, String> {
+        let (
+            archive_id,
+            topic_slug,
+            topic_category,
+            title,
+            language,
+            difficulty,
+            generator_cli,
+            base_commit,
+            starter_tar_gz,
+            model,
+        ) = {
+            let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
+            let entry = guard
+                .get_mut(workspace_id)
+                .ok_or_else(|| format!("Workspace `{workspace_id}` not loaded"))?;
+
+            entry
+                .workspace
+                .finalize_scaffold()
+                .map_err(|e| format!("{e:#}"))?;
+            entry.scaffolding = false;
+
+            let ws_uuid = Uuid::parse_str(workspace_id).unwrap_or(entry.archive_id);
+            entry.provenance = ProvenanceEngine::new(
+                ws_uuid,
+                entry.workspace.manifest().id.clone(),
+                entry.workspace.base_commit().to_string(),
+            );
+
+            let (tar_bytes, _sha) =
+                pack_dir_to_tar_gz(entry.workspace.root()).map_err(|e| format!("{e:#}"))?;
+            let model = build_workspace_view_model(
+                ws_uuid,
+                &entry.workspace,
+                false,
+                entry.generator_cli.clone(),
+                None,
+            )
+            .map_err(|e| format!("{e:#}"))?;
+
+            (
+                entry.archive_id,
+                entry.topic_slug.clone(),
+                entry.topic_category.clone(),
+                entry.workspace.manifest().title.clone(),
+                entry.workspace.manifest().language.clone(),
+                entry.difficulty.clone(),
+                entry.generator_cli.clone(),
+                entry.workspace.base_commit().to_string(),
+                tar_bytes,
+                model,
+            )
+        };
+
+        let now = chrono::Utc::now();
+        let _ = archive_store::save_local_starter(
+            SavedWorkspaceSummary {
+                id: archive_id,
+                topic_slug: topic_slug.clone(),
+                topic_category: topic_category.clone(),
+                title: title.clone(),
+                language: language.clone(),
+                difficulty: difficulty.clone(),
+                generator_cli: generator_cli.clone(),
+                base_commit_sha: base_commit.clone(),
+                status: "scaffolded".to_string(),
+                tests_passed: None,
+                unified_patch: None,
+                created_at: now,
+                updated_at: now,
+            },
+            &starter_tar_gz,
+        );
+
+        if let Some(client) = &self.client {
+            if !access_token.trim().is_empty() {
+                let req = SaveStarterArchiveRequest {
+                    workspace_id: archive_id,
+                    topic_slug,
+                    topic_category,
+                    title,
+                    language,
+                    difficulty,
+                    generator_cli,
+                    base_commit_sha: base_commit,
+                    starter_bundle_base64: BASE64.encode(&starter_tar_gz),
+                };
+                self.runtime
+                    .block_on(client.save_starter_archive(access_token, &req))
+                    .map_err(|e| {
+                        format!("Starter uploaded locally, but MinIO sync failed: {e:#}")
+                    })?;
+            }
+        }
+
+        Ok(model)
+    }
+
+    fn save_solution_archive(
+        &self,
+        access_token: &str,
+        workspace_id: &str,
+        tests_passed: Option<bool>,
+    ) -> std::result::Result<String, String> {
+        let (archive_id, patch, patch_sha, solution_tar_gz, provenance) = {
+            let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
+            let entry = guard
+                .get_mut(workspace_id)
+                .ok_or_else(|| format!("Workspace `{workspace_id}` not loaded"))?;
+
+            let patch = entry
+                .workspace
+                .generate_unified_patch()
+                .map_err(|e| format!("{e:#}"))?;
+            let patch_sha = ProblemWorkspace::patch_sha256(&patch);
+            entry.provenance.record_submission(patch_sha.clone());
+            let signed = entry
+                .provenance
+                .sign(b"cobalt-session-provenance-key")
+                .map_err(|e| format!("{e:#}"))?;
+            let (tar_bytes, _sha) =
+                pack_dir_to_tar_gz(entry.workspace.root()).map_err(|e| format!("{e:#}"))?;
+
+            (entry.archive_id, patch, patch_sha, tar_bytes, signed)
+        };
+
+        let _ =
+            archive_store::save_local_solution(archive_id, &patch, &solution_tar_gz, tests_passed);
+
+        if let Some(client) = &self.client {
+            if !access_token.trim().is_empty() {
+                let req = SaveSolutionArchiveRequest {
+                    unified_patch: patch,
+                    patch_sha256: patch_sha,
+                    solution_bundle_base64: BASE64.encode(&solution_tar_gz),
+                    provenance,
+                    tests_passed,
+                };
+                self.runtime
+                    .block_on(client.save_solution_archive(access_token, archive_id, &req))
+                    .map_err(|e| format!("Saved locally, but MinIO upload failed: {e:#}"))?;
+                return Ok("Saved starter + solution archive to MinIO & PostgreSQL".to_string());
+            }
+        }
+
+        Ok("Saved solution archive locally (~/.cobalt/archive)".to_string())
+    }
+}
+
+fn archetype_str(a: ProblemArchetype) -> &'static str {
+    match a {
+        ProblemArchetype::Concurrency => "concurrency",
+        ProblemArchetype::Idempotency => "idempotency",
+        ProblemArchetype::PerformanceRegression => "performance_regression",
+        ProblemArchetype::ContractExtension => "contract_extension",
     }
 }
 
@@ -565,6 +904,9 @@ fn map_lsp_status(status: LspServerStatus) -> LspStatusSnapshot {
 fn build_workspace_view_model(
     session_id: Uuid,
     workspace: &ProblemWorkspace,
+    scaffolding: bool,
+    preferred_cli_id: String,
+    scaffold_trigger_command: Option<String>,
 ) -> Result<WorkspaceViewModel> {
     let provenance = ProvenanceEngine::new(
         session_id,
@@ -584,16 +926,33 @@ fn build_workspace_view_model(
     ];
     let is_source_file = |f: &str| source_exts.iter().any(|ext| f.ends_with(ext));
 
-    let active_file = files
-        .iter()
-        .find(|f| is_source_file(f) && (f.starts_with("src/") || f.starts_with("src\\")))
-        .or_else(|| files.iter().find(|f| is_source_file(f)))
-        .cloned()
-        .unwrap_or_else(|| "PROBLEM.md".to_string());
+    let active_file = if scaffolding {
+        files
+            .iter()
+            .find(|f| f.as_str() == "PROBLEM.md")
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        files
+            .iter()
+            .find(|f| f.as_str() == "PROBLEM.md")
+            .or_else(|| {
+                files.iter().find(|f| {
+                    is_source_file(f) && (f.starts_with("src/") || f.starts_with("src\\"))
+                })
+            })
+            .or_else(|| files.iter().find(|f| is_source_file(f)))
+            .cloned()
+            .unwrap_or_default()
+    };
 
-    let active_file_content = workspace
-        .read_file(&active_file)
-        .unwrap_or_else(|_| String::new());
+    let active_file_content = if active_file.is_empty() {
+        String::new()
+    } else {
+        workspace
+            .read_file(&active_file)
+            .unwrap_or_else(|_| String::new())
+    };
 
     let unified_diff = workspace.generate_unified_patch().unwrap_or_default();
 
@@ -612,85 +971,10 @@ fn build_workspace_view_model(
             provenance.events().len(),
             &workspace.base_commit()[..workspace.base_commit().len().min(8)]
         ),
+        scaffolding,
+        preferred_cli_id,
+        scaffold_trigger_command,
     })
-}
-
-fn read_manifest_from_dir(dir: &Path) -> Option<ProblemManifest> {
-    ProblemWorkspace::read_manifest(dir).ok()
-}
-
-fn default_runtime_image_label(language: &str) -> String {
-    match language.to_ascii_lowercase().as_str() {
-        "rust" => "cobalt-rust:1.100",
-        "python" | "py" => "cobalt-python:3.12",
-        "typescript" | "ts" | "javascript" | "js" => "cobalt-node:22",
-        "go" | "golang" => "cobalt-go:1.24",
-        "java" => "cobalt-java:21",
-        "cpp" | "c++" | "c" => "cobalt-cpp:18",
-        _ => "cobalt-polyglot:latest",
-    }
-    .to_string()
-}
-
-fn list_local_dev_problems() -> Result<Vec<ProblemSummary>> {
-    let root = PathBuf::from("problems");
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
-
-    let mut manifests = Vec::new();
-    for entry in std::fs::read_dir(&root)? {
-        let dir = entry?.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let languages_dir = dir.join("languages");
-        if languages_dir.is_dir() {
-            for lang_entry in std::fs::read_dir(&languages_dir)? {
-                let lang_dir = lang_entry?.path();
-                if lang_dir.is_dir() {
-                    if let Some(m) = read_manifest_from_dir(&lang_dir) {
-                        manifests.push(m);
-                    }
-                }
-            }
-        } else if let Some(m) = read_manifest_from_dir(&dir) {
-            manifests.push(m);
-        }
-    }
-
-    let mut grouped: BTreeMap<String, ProblemSummary> = BTreeMap::new();
-    for m in manifests {
-        let runtime_image = default_runtime_image_label(&m.language);
-        let option = ProblemLanguageOption {
-            language: m.language.clone(),
-            latest_version: m.version.clone(),
-            time_limit_minutes: m.time_limit_minutes,
-            runtime_image: runtime_image.clone(),
-        };
-        let entry = grouped
-            .entry(m.id.clone())
-            .or_insert_with(|| ProblemSummary {
-                id: Uuid::new_v4(),
-                slug: m.id.clone(),
-                title: m.title.clone(),
-                archetype: m.archetype,
-                primary_language: m.language.clone(),
-                difficulty: "medium".to_string(),
-                latest_version: m.version.clone(),
-                time_limit_minutes: m.time_limit_minutes,
-                runtime_image,
-                available_languages: Vec::new(),
-            });
-        entry.available_languages.push(option);
-    }
-
-    let mut out: Vec<ProblemSummary> = grouped.into_values().collect();
-    for p in &mut out {
-        p.available_languages
-            .sort_by(|a, b| a.language.cmp(&b.language));
-    }
-    Ok(out)
 }
 
 fn main() -> Result<()> {
@@ -724,15 +1008,18 @@ fn main() -> Result<()> {
     let workspaces = Arc::new(Mutex::new(HashMap::new()));
     let lsp = LspManager::new();
     let pty = PtyManager::new();
+    let client = api_url.as_ref().map(ControlPlaneClient::new);
 
     let catalog_handler = Arc::new(AppCatalogHandler {
-        client: api_url.as_ref().map(ControlPlaneClient::new),
+        client: client.clone(),
         runtime: runtime.clone(),
         workspaces: workspaces.clone(),
         lsp: lsp.clone(),
+        pty: pty.clone(),
     });
 
     let workspace_handler = Arc::new(AppWorkspaceHandler {
+        client,
         runtime: runtime.clone(),
         workspaces,
         lsp,

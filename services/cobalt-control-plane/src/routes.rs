@@ -1,19 +1,25 @@
 //! Axum HTTP routes for Cobalt authentication, catalog, and sessions
 //! backed by PostgreSQL + MinIO.
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use chrono::{Duration, Utc};
 use cobalt_protocol::{
-    AssessmentSession, AuthResponse, AuthSession, AuthenticatedUser, B2bInviteRedeemRequest,
-    CreateSessionRequest, LogoutRequest, OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig,
-    ProblemArchetype, ProblemLanguageOption, ProblemSummary, RefreshTokenRequest,
-    SessionBundleResponse, SessionMode, SessionState,
+    ArchiveBundleKind, ArchiveBundleResponse, AssessmentSession, AuthResponse, AuthSession,
+    AuthenticatedUser, B2bInviteRedeemRequest, CreateSessionRequest, LogoutRequest,
+    OAuthExchangeRequest, OAuthProvider, OAuthProvidersConfig, ProblemArchetype,
+    ProblemLanguageOption, ProblemSummary, RefreshTokenRequest, SaveSolutionArchiveRequest,
+    SaveStarterArchiveRequest, SavedWorkspaceSummary, SessionBundleResponse, SessionMode,
+    SessionState,
 };
+use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -44,6 +50,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/problems", get(list_problems))
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/{id}/bundle", get(get_session_bundle))
+        .route("/v1/archive", get(list_archive))
+        .route("/v1/archive/starter", post(save_starter_archive))
+        .route("/v1/archive/{id}/solution", post(save_solution_archive))
+        .route("/v1/archive/{id}/bundle", get(get_archive_bundle))
+        .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -674,4 +685,282 @@ fn parse_archetype(s: &str) -> ProblemArchetype {
         "contract_extension" => ProblemArchetype::ContractExtension,
         _ => ProblemArchetype::Concurrency,
     }
+}
+
+#[derive(Deserialize)]
+struct ArchiveBundleQuery {
+    kind: Option<String>,
+}
+
+async fn list_archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<SavedWorkspaceSummary>>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let rows = sqlx::query(
+        "SELECT id, topic_slug, topic_category, title, language, difficulty, generator_cli,
+                base_commit_sha, status, tests_passed, unified_patch, created_at, updated_at
+         FROM saved_workspaces
+         WHERE user_id = $1
+         ORDER BY updated_at DESC",
+    )
+    .bind(claims.sub)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| SavedWorkspaceSummary {
+            id: row.get("id"),
+            topic_slug: row.get("topic_slug"),
+            topic_category: row.get("topic_category"),
+            title: row.get("title"),
+            language: row.get("language"),
+            difficulty: row.get("difficulty"),
+            generator_cli: row.get("generator_cli"),
+            base_commit_sha: row.get("base_commit_sha"),
+            status: row.get("status"),
+            tests_passed: row.get("tests_passed"),
+            unified_patch: row.get("unified_patch"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+async fn save_starter_archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SaveStarterArchiveRequest>,
+) -> Result<Json<SavedWorkspaceSummary>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+    let bundle_bytes = BASE64
+        .decode(req.starter_bundle_base64.trim())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
+    let sha256_hex = hex::encode(Sha256::digest(&bundle_bytes));
+
+    let starter_key = format!(
+        "archives/{}/{}/starter.tar.gz",
+        claims.sub, req.workspace_id
+    );
+    state
+        .storage
+        .ensure_bucket()
+        .await
+        .map_err(ApiError::internal)?;
+    state
+        .storage
+        .put_object(&starter_key, bundle_bytes, "application/gzip")
+        .await
+        .map_err(ApiError::internal)?;
+
+    let row = sqlx::query(
+        "INSERT INTO saved_workspaces (
+             id, user_id, topic_slug, topic_category, title, language, difficulty,
+             generator_cli, base_commit_sha, starter_bundle_key, starter_bundle_sha256, status
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'scaffolded')
+         ON CONFLICT (id) DO UPDATE SET
+             title = EXCLUDED.title,
+             base_commit_sha = EXCLUDED.base_commit_sha,
+             starter_bundle_key = EXCLUDED.starter_bundle_key,
+             starter_bundle_sha256 = EXCLUDED.starter_bundle_sha256,
+             updated_at = NOW()
+         RETURNING id, topic_slug, topic_category, title, language, difficulty, generator_cli,
+                   base_commit_sha, status, tests_passed, unified_patch, created_at, updated_at",
+    )
+    .bind(req.workspace_id)
+    .bind(claims.sub)
+    .bind(&req.topic_slug)
+    .bind(&req.topic_category)
+    .bind(&req.title)
+    .bind(&req.language)
+    .bind(&req.difficulty)
+    .bind(&req.generator_cli)
+    .bind(&req.base_commit_sha)
+    .bind(&starter_key)
+    .bind(&sha256_hex)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(SavedWorkspaceSummary {
+        id: row.get("id"),
+        topic_slug: row.get("topic_slug"),
+        topic_category: row.get("topic_category"),
+        title: row.get("title"),
+        language: row.get("language"),
+        difficulty: row.get("difficulty"),
+        generator_cli: row.get("generator_cli"),
+        base_commit_sha: row.get("base_commit_sha"),
+        status: row.get("status"),
+        tests_passed: row.get("tests_passed"),
+        unified_patch: row.get("unified_patch"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }))
+}
+
+async fn save_solution_archive(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<Uuid>,
+    Json(req): Json<SaveSolutionArchiveRequest>,
+) -> Result<Json<SavedWorkspaceSummary>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let owner_row = sqlx::query("SELECT user_id FROM saved_workspaces WHERE id = $1")
+        .bind(workspace_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+
+    let Some(owner) = owner_row else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Archived starter workspace not found",
+        ));
+    };
+    let owner_id: Uuid = owner.get("user_id");
+    if owner_id != claims.sub {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Workspace does not belong to authenticated user",
+        ));
+    }
+
+    let solution_bytes = BASE64
+        .decode(req.solution_bundle_base64.trim())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
+    let solution_sha = hex::encode(Sha256::digest(&solution_bytes));
+    let solution_key = format!("archives/{}/{}/solution.tar.gz", claims.sub, workspace_id);
+
+    state
+        .storage
+        .ensure_bucket()
+        .await
+        .map_err(ApiError::internal)?;
+    state
+        .storage
+        .put_object(&solution_key, solution_bytes, "application/gzip")
+        .await
+        .map_err(ApiError::internal)?;
+
+    let provenance_val = serde_json::to_value(&req.provenance).map_err(ApiError::internal)?;
+
+    let row = sqlx::query(
+        "UPDATE saved_workspaces
+         SET solution_bundle_key = $1,
+             solution_bundle_sha256 = $2,
+             unified_patch = $3,
+             provenance_json = $4,
+             tests_passed = $5,
+             status = 'solved',
+             updated_at = NOW()
+         WHERE id = $6
+         RETURNING id, topic_slug, topic_category, title, language, difficulty, generator_cli,
+                   base_commit_sha, status, tests_passed, unified_patch, created_at, updated_at",
+    )
+    .bind(&solution_key)
+    .bind(&solution_sha)
+    .bind(&req.unified_patch)
+    .bind(&provenance_val)
+    .bind(req.tests_passed)
+    .bind(workspace_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    Ok(Json(SavedWorkspaceSummary {
+        id: row.get("id"),
+        topic_slug: row.get("topic_slug"),
+        topic_category: row.get("topic_category"),
+        title: row.get("title"),
+        language: row.get("language"),
+        difficulty: row.get("difficulty"),
+        generator_cli: row.get("generator_cli"),
+        base_commit_sha: row.get("base_commit_sha"),
+        status: row.get("status"),
+        tests_passed: row.get("tests_passed"),
+        unified_patch: row.get("unified_patch"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }))
+}
+
+async fn get_archive_bundle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<Uuid>,
+    Query(query): Query<ArchiveBundleQuery>,
+) -> Result<Json<ArchiveBundleResponse>, ApiError> {
+    let claims = authenticate(&state, &headers)?;
+
+    let row = sqlx::query(
+        "SELECT user_id, base_commit_sha, starter_bundle_key, starter_bundle_sha256,
+                solution_bundle_key, solution_bundle_sha256, unified_patch
+         FROM saved_workspaces
+         WHERE id = $1",
+    )
+    .bind(workspace_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let Some(rec) = row else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Saved workspace not found",
+        ));
+    };
+    let owner_id: Uuid = rec.get("user_id");
+    if owner_id != claims.sub {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Workspace does not belong to authenticated user",
+        ));
+    }
+
+    let requested_kind = match query.kind.as_deref() {
+        Some("solution") => ArchiveBundleKind::Solution,
+        _ => ArchiveBundleKind::Starter,
+    };
+
+    let (key, sha256_hex) = match requested_kind {
+        ArchiveBundleKind::Starter => (
+            rec.get::<String, _>("starter_bundle_key"),
+            rec.get::<String, _>("starter_bundle_sha256"),
+        ),
+        ArchiveBundleKind::Solution => {
+            let k: Option<String> = rec.get("solution_bundle_key");
+            let s: Option<String> = rec.get("solution_bundle_sha256");
+            match (k, s) {
+                (Some(key), Some(sha)) => (key, sha),
+                _ => {
+                    return Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "No solution has been saved for this workspace yet",
+                    ));
+                }
+            }
+        }
+    };
+
+    let download_url = state
+        .storage
+        .presign_get_url(&key, 900)
+        .map_err(ApiError::internal)?;
+
+    Ok(Json(ArchiveBundleResponse {
+        workspace_id,
+        kind: requested_kind,
+        download_url,
+        sha256_hex,
+        base_commit_sha: rec.get("base_commit_sha"),
+        unified_patch: rec.get("unified_patch"),
+    }))
 }

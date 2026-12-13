@@ -1015,6 +1015,8 @@ name = "cobalt-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "chrono",
  "cobalt-agent",
  "cobalt-api",
  "cobalt-auth",
@@ -1023,7 +1025,10 @@ dependencies = [
  "cobalt-provenance",
  "cobalt-ui",
  "cobalt-workspace",
+ "hex",
  "lsp-types",
+ "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1053,6 +1058,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "cobalt-protocol",
  "dotenvy",
@@ -1122,6 +1128,7 @@ dependencies = [
  "cobalt-protocol",
  "gpui-kit",
  "lsp-types",
+ "uuid",
 ]
 
 [[package]]

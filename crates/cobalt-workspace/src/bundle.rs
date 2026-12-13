@@ -1,15 +1,17 @@
 //! Safe pure-Rust `.tar.gz` bundle verification and hydration into an
 //! isolated per-session local workspace directory.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::ProblemWorkspace;
+use crate::{ensure_git_baseline, ProblemWorkspace};
 
 /// Returns `$HOME/.cobalt/workspaces` (or temp fallback).
 pub fn default_workspace_cache_root() -> PathBuf {
@@ -44,6 +46,140 @@ pub fn hydrate_from_tar_gz(
 
     unpack_tar_gz(bundle_bytes, &dest)?;
     ProblemWorkspace::open(&dest)
+}
+
+/// Hydrates an archived starter + solution workspace cleanly so `git diff`
+/// compares the saved solution against the exact starter baseline commit.
+pub fn hydrate_solution_archive(
+    workspace_id: Uuid,
+    starter_bytes: &[u8],
+    starter_sha256: &str,
+    solution_bytes: &[u8],
+    solution_sha256: &str,
+    cache_root: &Path,
+) -> Result<ProblemWorkspace> {
+    let actual_starter = hex::encode(Sha256::digest(starter_bytes));
+    if !actual_starter.eq_ignore_ascii_case(starter_sha256.trim()) {
+        bail!("starter bundle SHA-256 mismatch: expected {starter_sha256}, got {actual_starter}");
+    }
+    let actual_solution = hex::encode(Sha256::digest(solution_bytes));
+    if !actual_solution.eq_ignore_ascii_case(solution_sha256.trim()) {
+        bail!(
+            "solution bundle SHA-256 mismatch: expected {solution_sha256}, got {actual_solution}"
+        );
+    }
+
+    let dest = cache_root.join(workspace_id.to_string());
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)
+            .with_context(|| format!("failed clearing existing workspace {}", dest.display()))?;
+    }
+    std::fs::create_dir_all(&dest)?;
+
+    unpack_tar_gz(starter_bytes, &dest)?;
+    let _base_commit = ensure_git_baseline(&dest)?;
+    unpack_tar_gz(solution_bytes, &dest)?;
+    ProblemWorkspace::open(&dest)
+}
+
+/// Packages all non-ignored files in `root` into a deterministic POSIX USTAR `.tar.gz`
+/// archive and returns `(tar_gz_bytes, sha256_hex)`.
+pub fn pack_dir_to_tar_gz(root: &Path) -> Result<(Vec<u8>, String)> {
+    let mut rel_paths = Vec::new();
+    collect_packable_files(root, root, &mut rel_paths)?;
+    rel_paths.sort();
+
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    for rel in rel_paths {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let data = std::fs::read(root.join(&rel))
+            .with_context(|| format!("failed reading {} while packing archive", rel.display()))?;
+        write_ustar_entry(&mut encoder, &rel_str, &data)?;
+    }
+    encoder.write_all(&[0u8; 1024])?;
+    let bytes = encoder.finish()?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, sha))
+}
+
+fn collect_packable_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git"
+                | "target"
+                | "node_modules"
+                | "__pycache__"
+                | ".venv"
+                | "dist"
+                | "build"
+                | ".DS_Store"
+                | "Cargo.lock"
+                | ".cobalt-scaffold.md"
+        ) || name.ends_with(".pyc")
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_packable_files(root, &path, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_ustar_entry(out: &mut impl Write, rel_path: &str, data: &[u8]) -> Result<()> {
+    let (name, prefix) = if rel_path.len() <= 100 {
+        (rel_path, "")
+    } else if let Some((p, n)) = rel_path.rsplit_once('/') {
+        if p.len() <= 155 && n.len() <= 100 {
+            (n, p)
+        } else {
+            bail!("path exceeds POSIX USTAR length limit: {rel_path}");
+        }
+    } else {
+        bail!("path exceeds POSIX USTAR length limit: {rel_path}");
+    };
+
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    write_octal(&mut header[100..108], 0o644, 7);
+    write_octal(&mut header[108..116], 0, 7);
+    write_octal(&mut header[116..124], 0, 7);
+    write_octal(&mut header[124..136], data.len() as u64, 11);
+    write_octal(&mut header[136..148], 0, 11);
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    }
+    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+    let chk = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+
+    out.write_all(&header)?;
+    out.write_all(data)?;
+    let rem = data.len() % 512;
+    if rem != 0 {
+        out.write_all(&vec![0u8; 512 - rem])?;
+    }
+    Ok(())
+}
+
+fn write_octal(buf: &mut [u8], value: u64, digits: usize) {
+    let formatted = format!("{value:0digits$o}");
+    let bytes = formatted.as_bytes();
+    let copy_len = bytes.len().min(buf.len().saturating_sub(1));
+    buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    buf[copy_len] = 0;
 }
 
 /// Pure-Rust POSIX USTAR `.tar.gz` unpacker with strict path-traversal checks.
@@ -182,5 +318,46 @@ mod tests {
         assert!(unpack_tar_gz(&evil, dir.path()).is_err());
 
         assert!(hydrate_from_tar_gz(Uuid::new_v4(), &bytes, "0000", dir.path()).is_err());
+    }
+
+    #[test]
+    fn packs_and_hydrates_starter_plus_solution_archive_with_diff() {
+        let src = tempdir().unwrap();
+        let mut ws = ProblemWorkspace::open_scaffolding(
+            src.path(),
+            "test-topic",
+            "Test Topic",
+            crate::ProblemArchetype::Concurrency,
+            "rust",
+            45,
+            "# Scaffold",
+        )
+        .unwrap();
+        ws.write_file("PROBLEM.md", "# Test Topic\nSolve me.")
+            .unwrap();
+        ws.write_file("src/lib.rs", "pub fn ans() -> i32 { 0 }\n")
+            .unwrap();
+        ws.finalize_scaffold().unwrap();
+
+        let (starter_bytes, starter_sha) = pack_dir_to_tar_gz(src.path()).unwrap();
+
+        ws.write_file("src/lib.rs", "pub fn ans() -> i32 { 42 }\n")
+            .unwrap();
+        let (solution_bytes, solution_sha) = pack_dir_to_tar_gz(src.path()).unwrap();
+
+        let dst_cache = tempdir().unwrap();
+        let reopened = hydrate_solution_archive(
+            Uuid::new_v4(),
+            &starter_bytes,
+            &starter_sha,
+            &solution_bytes,
+            &solution_sha,
+            dst_cache.path(),
+        )
+        .unwrap();
+
+        let patch = reopened.generate_unified_patch().unwrap();
+        assert!(patch.contains("-pub fn ans() -> i32 { 0 }"));
+        assert!(patch.contains("+pub fn ans() -> i32 { 42 }"));
     }
 }

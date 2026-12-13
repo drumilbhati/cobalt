@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
 cobalt-agent = { path = "../cobalt-agent" }
 cobalt-api = { path = "../cobalt-api" }
 cobalt-auth = { path = "../cobalt-auth" }
@@ -14,7 +16,10 @@ cobalt-protocol = { path = "../cobalt-protocol" }
 cobalt-provenance = { path = "../cobalt-provenance" }
 cobalt-ui = { path = "../cobalt-ui" }
 cobalt-workspace = { path = "../cobalt-workspace" }
+hex.workspace = true
 lsp-types.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -33,13 +33,16 @@ pub struct TerminalView {
     cols: u16,
     error_message: Option<String>,
     _poll_task: Option<Task<()>>,
+    _auto_prompt_task: Option<Task<()>>,
 }
 
 impl TerminalView {
     pub fn new(handler: Arc<dyn WorkspaceHandler>, cx: &mut Context<Self>) -> Self {
         let available_clis = handler.list_available_clis();
         let active_cli_id = available_clis
-            .first()
+            .iter()
+            .find(|c| c.id != "shell")
+            .or_else(|| available_clis.first())
             .map(|c| c.id.clone())
             .unwrap_or_else(|| "shell".to_string());
         let focus_handle = cx.focus_handle();
@@ -57,6 +60,7 @@ impl TerminalView {
             cols: 72,
             error_message: None,
             _poll_task: None,
+            _auto_prompt_task: None,
         }
     }
 
@@ -80,25 +84,69 @@ impl TerminalView {
         }
     }
 
-    pub fn set_workspace(&mut self, workspace_id: String, cx: &mut Context<Self>) {
-        if self.workspace_id == workspace_id && !workspace_id.is_empty() {
-            return;
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    pub fn set_workspace_with_cli(
+        &mut self,
+        workspace_id: String,
+        preferred_cli_id: Option<&str>,
+        auto_send_line: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.available_clis = self.handler.list_available_clis();
+        if let Some(pref) = preferred_cli_id.filter(|s| !s.is_empty()) {
+            if self.available_clis.iter().any(|c| c.id == pref) {
+                self.active_cli_id = pref.to_string();
+            }
         }
-        if !self.workspace_id.is_empty() {
+        let same_ws = self.workspace_id == workspace_id && !workspace_id.is_empty();
+        if !same_ws && !self.workspace_id.is_empty() {
             self.handler.terminal_close(&self.workspace_id);
         }
         self.workspace_id = workspace_id;
-        self.available_clis = self.handler.list_available_clis();
-        self.snapshot = None;
-        self.last_generation = 0;
-        self.scroll_offset = 0;
-        self.error_message = None;
-        self._poll_task = None;
+        self._auto_prompt_task = None;
 
-        if !self.workspace_id.is_empty() {
-            let cli_id = self.active_cli_id.clone();
-            self.launch_cli(&cli_id, cx);
+        if !same_ws {
+            self.snapshot = None;
+            self.last_generation = 0;
+            self.scroll_offset = 0;
+            self.error_message = None;
+            self._poll_task = None;
+
+            if !self.workspace_id.is_empty() {
+                let cli_id = self.active_cli_id.clone();
+                self.launch_cli(&cli_id, cx);
+            }
         }
+
+        if let Some(prompt_line) = auto_send_line {
+            let handler = self.handler.clone();
+            let ws_id = self.workspace_id.clone();
+            self._auto_prompt_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1300))
+                    .await;
+                let still_same = this
+                    .read_with(cx, |view, _| view.workspace_id == ws_id)
+                    .unwrap_or(false);
+                if still_same {
+                    let payload = format!("{prompt_line}\r");
+                    let _ = handler.terminal_write(&ws_id, payload.as_bytes());
+                }
+            }));
+        }
+    }
+
+    pub fn send_line(&self, line: &str) {
+        if self.workspace_id.is_empty() {
+            return;
+        }
+        let payload = format!("{line}\r");
+        let _ = self
+            .handler
+            .terminal_write(&self.workspace_id, payload.as_bytes());
     }
 
     pub fn launch_cli(&mut self, cli_id: &str, cx: &mut Context<Self>) {

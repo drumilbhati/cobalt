@@ -18,6 +18,77 @@ use tracing::debug;
 
 const DEFAULT_SCROLLBACK_LEN: usize = 2000;
 
+pub const SCAFFOLD_TRIGGER_LINE: &str = "Read .cobalt-scaffold.md in this directory and scaffold the starter repository now. Create PROBLEM.md, cobalt.problem.toml, starter source files, and failing public tests without implementing the solution.";
+
+pub struct ScaffoldPromptSpec<'a> {
+    pub topic_slug: &'a str,
+    pub topic_title: &'a str,
+    pub topic_category: &'a str,
+    pub topic_summary: &'a str,
+    pub archetype: &'a str,
+    pub language: &'a str,
+    pub difficulty: &'a str,
+    pub time_limit_minutes: u32,
+}
+
+/// Builds a structured `.cobalt-scaffold.md` instruction file for the candidate's
+/// local AI CLI (`claude`, `codex`, `gemini`, `aider`, etc.) inside the empty workspace.
+pub fn build_scaffold_prompt(spec: &ScaffoldPromptSpec<'_>) -> String {
+    let ScaffoldPromptSpec {
+        topic_slug,
+        topic_title,
+        topic_category,
+        topic_summary,
+        archetype,
+        language,
+        difficulty,
+        time_limit_minutes,
+    } = *spec;
+    format!(
+        r#"# Cobalt Problem Scaffolding Instructions
+
+You are scaffolding a realistic, repo-scale engineering assessment inside the current working directory.
+
+## Target Topic
+- **Topic Slug:** `{topic_slug}`
+- **Title:** {topic_title}
+- **Category:** {topic_category}
+- **Archetype:** `{archetype}`
+- **Language:** `{language}`
+- **Difficulty:** `{difficulty}`
+- **Suggested Time Limit:** {time_limit_minutes} minutes
+- **Scope:** {topic_summary}
+
+## Strict Rules (DO NOT SPOIL)
+1. Generate **ONLY the starter repository and public tests**.
+2. **Do NOT implement the solution or fix the bug yourself.**
+3. **Do NOT include solution code, spoilers, or step-by-step fix instructions inside `PROBLEM.md`.**
+4. Leave the working directory cleanly buildable, with the public test suite compiling cleanly and **failing on at least one requirement** that the engineer must solve.
+
+## Required Files
+1. `PROBLEM.md`:
+   - `# {topic_title}`
+   - `## Context`: Realistic production system background matching the topic.
+   - `## Task`: Concrete numbered engineering requirements and edge cases.
+   - `## Constraints`: Performance, concurrency, API backward-compatibility, and command to run public tests.
+2. `cobalt.problem.toml` (TOML manifest):
+   ```toml
+   id = "{topic_slug}"
+   version = "0.1.0"
+   title = "{topic_title}"
+   archetype = "{archetype}"
+   language = "{language}"
+   time_limit_minutes = {time_limit_minutes}
+   public_test_command = [...] # e.g. ["cargo", "test"] or ["pytest", "-q"] or ["go", "test", "./..."] or ["npm", "test"]
+   ```
+3. Language project manifest & starter code (`src/...`) with realistic multi-module structure and an intentional bug/gap aligned with `{topic_title}` and `{difficulty}` difficulty.
+4. Public tests (`tests/...` or idiomatic language test files) verifying correctness and key edge cases, runnable via `public_test_command`.
+
+After creating all files, run the public test command once to confirm the project compiles and the starter tests fail as intended, then stop immediately.
+"#
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedCli {
     pub id: String,

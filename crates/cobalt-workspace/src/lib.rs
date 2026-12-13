@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use cobalt_protocol::ProblemManifest;
+use cobalt_protocol::{ProblemArchetype, ProblemManifest};
 use sha2::{Digest, Sha256};
 
 /// Result of running the problem's local public test command.
@@ -65,6 +65,72 @@ impl ProblemWorkspace {
             brief_markdown,
             base_commit,
         })
+    }
+
+    /// Initializes an empty workspace directory for interactive AI scaffolding
+    /// before `cobalt.problem.toml` or `.git` exist yet.
+    pub fn open_scaffolding(
+        root: impl AsRef<Path>,
+        topic_slug: &str,
+        title: &str,
+        archetype: ProblemArchetype,
+        language: &str,
+        time_limit_minutes: u32,
+        scaffold_prompt_markdown: &str,
+    ) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        if root.exists() {
+            std::fs::remove_dir_all(&root)?;
+        }
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join(".cobalt-scaffold.md"), scaffold_prompt_markdown)?;
+
+        let normalized_lang = language.trim().to_ascii_lowercase();
+        let manifest = ProblemManifest {
+            id: topic_slug.to_string(),
+            version: "0.1.0".to_string(),
+            title: title.to_string(),
+            archetype,
+            language: normalized_lang.clone(),
+            time_limit_minutes,
+            public_test_command: default_public_test_command(&normalized_lang),
+        };
+
+        Ok(Self {
+            root,
+            manifest,
+            brief_markdown: scaffold_prompt_markdown.to_string(),
+            base_commit: "scaffolding".to_string(),
+        })
+    }
+
+    /// Finalizes AI scaffolding by removing `.cobalt-scaffold.md`, ensuring
+    /// `cobalt.problem.toml` and `PROBLEM.md` exist, and committing the clean
+    /// starter baseline in `.git`.
+    pub fn finalize_scaffold(&mut self) -> Result<()> {
+        let _ = std::fs::remove_file(self.root.join(".cobalt-scaffold.md"));
+
+        let manifest_path = self.root.join("cobalt.problem.toml");
+        if !manifest_path.exists() {
+            let toml_text = toml::to_string_pretty(&self.manifest)
+                .context("failed serializing fallback cobalt.problem.toml")?;
+            std::fs::write(&manifest_path, toml_text)?;
+        }
+
+        self.manifest = Self::read_manifest(&self.root)?;
+        let brief_path = self.root.join("PROBLEM.md");
+        self.brief_markdown = std::fs::read_to_string(&brief_path).unwrap_or_else(|_| {
+            format!(
+                "# {}\n\nScaffolded in `{}`.",
+                self.manifest.title, self.manifest.language
+            )
+        });
+        if !brief_path.exists() {
+            std::fs::write(&brief_path, &self.brief_markdown)?;
+        }
+
+        self.base_commit = ensure_git_baseline(&self.root)?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -169,6 +235,9 @@ impl ProblemWorkspace {
     /// Generates a unified diff (`.patch`) from `base_commit` to the current
     /// working tree (including untracked files via temporary index).
     pub fn generate_unified_patch(&self) -> Result<String> {
+        if !self.root.join(".git").exists() || self.base_commit == "scaffolding" {
+            return Ok(String::new());
+        }
         let temp_index = self.root.join(".git").join("cobalt-patch.index");
         let _ = std::fs::remove_file(&temp_index);
 
@@ -236,7 +305,7 @@ impl ProblemWorkspace {
     }
 }
 
-fn ensure_git_baseline(root: &Path) -> Result<String> {
+pub(crate) fn ensure_git_baseline(root: &Path) -> Result<String> {
     if !root.join(".git").exists() {
         run_git(root, &["init"])?;
         write_workspace_git_excludes(root)?;
@@ -287,11 +356,50 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub fn default_public_test_command(language: &str) -> Vec<String> {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "rust" => vec!["cargo".into(), "test".into()],
+        "python" => vec!["pytest".into(), "-q".into()],
+        "go" => vec!["go".into(), "test".into(), "./...".into()],
+        "typescript" | "javascript" => vec!["npm".into(), "test".into()],
+        "cpp" | "c" => vec![
+            "sh".into(),
+            "-c".into(),
+            "cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure"
+                .into(),
+        ],
+        "java" => vec!["mvn".into(), "test".into()],
+        "csharp" => vec!["dotnet".into(), "test".into()],
+        "kotlin" => vec!["gradle".into(), "test".into()],
+        "swift" => vec!["swift".into(), "test".into()],
+        "ruby" => vec!["bundle".into(), "exec".into(), "rspec".into()],
+        "php" => vec!["./vendor/bin/phpunit".into()],
+        _ => vec![
+            "echo".into(),
+            "configure public_test_command in cobalt.problem.toml".into(),
+        ],
+    }
+}
+
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git"
+                | "target"
+                | "node_modules"
+                | "__pycache__"
+                | ".venv"
+                | "dist"
+                | "build"
+                | ".DS_Store"
+                | "Cargo.lock"
+                | ".cobalt-scaffold.md"
+        ) || name.ends_with(".pyc")
+        {
             continue;
         }
         if path.is_dir() {

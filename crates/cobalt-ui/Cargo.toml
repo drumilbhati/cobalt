@@ -9,3 +9,4 @@ anyhow.workspace = true
 cobalt-protocol = { path = "../cobalt-protocol" }
 gpui-kit.workspace = true
 lsp-types.workspace = true
+uuid.workspace = true

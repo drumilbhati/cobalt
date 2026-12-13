@@ -12,8 +12,11 @@ mod workspace_view;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cobalt_protocol::{AuthSession, OAuthProvider, ProblemSummary};
+use cobalt_protocol::{
+    ArchiveBundleKind, AuthSession, OAuthProvider, SavedWorkspaceSummary, TopicDefinition,
+};
 use gpui_kit::*;
+use uuid::Uuid;
 
 use auth_view::AuthView;
 use catalog_view::CatalogView;
@@ -32,14 +35,26 @@ pub trait AuthHandler: Send + Sync + 'static {
     fn sign_out(&self) -> Result<(), String>;
 }
 
-/// Callback bridge for listing problems and hydrating a MinIO session bundle.
+/// Callback bridge for listing local CLIs, scaffolding topic workspaces, and opening MinIO archives.
 pub trait CatalogHandler: Send + Sync + 'static {
-    fn list_problems(&self, access_token: &str) -> Result<Vec<ProblemSummary>, String>;
-    fn start_problem(
+    fn list_available_clis(&self) -> Vec<TerminalCliOption>;
+    fn start_topic_scaffold(
         &self,
         access_token: &str,
-        problem: ProblemSummary,
+        topic: TopicDefinition,
         language: String,
+        difficulty: String,
+        generator_cli_id: String,
+    ) -> Result<WorkspaceViewModel, String>;
+    fn list_saved_workspaces(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<SavedWorkspaceSummary>, String>;
+    fn open_saved_workspace(
+        &self,
+        access_token: &str,
+        workspace_id: Uuid,
+        kind: ArchiveBundleKind,
     ) -> Result<WorkspaceViewModel, String>;
 }
 
@@ -219,6 +234,23 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
     fn poll_workspace_changes(&self, _workspace_id: &str) -> WorkspaceChangesDto {
         WorkspaceChangesDto::default()
     }
+
+    fn finalize_scaffold_and_archive(
+        &self,
+        _access_token: &str,
+        _workspace_id: &str,
+    ) -> Result<WorkspaceViewModel, String> {
+        Err("Scaffolding handler not configured".to_string())
+    }
+
+    fn save_solution_archive(
+        &self,
+        _access_token: &str,
+        _workspace_id: &str,
+        _tests_passed: Option<bool>,
+    ) -> Result<String, String> {
+        Err("Archive handler not configured".to_string())
+    }
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
@@ -234,6 +266,9 @@ pub struct WorkspaceViewModel {
     pub active_file_content: String,
     pub unified_diff: String,
     pub provenance_summary: String,
+    pub scaffolding: bool,
+    pub preferred_cli_id: String,
+    pub scaffold_trigger_command: Option<String>,
 }
 
 /// Root screen router switching cleanly across `AuthView` -> `CatalogView` -> `WorkspaceView`.
@@ -286,6 +321,10 @@ impl CobaltAppView {
         let on_back_to_catalog = Rc::new(move |cx: &mut App| {
             let _ = app_handle_back.update(cx, |this, cx| {
                 this.workspace_active = false;
+                let session = this.session.clone();
+                this.catalog_view.update(cx, |cat, cx| {
+                    cat.set_session_and_refresh(session, cx);
+                });
                 cx.notify();
             });
         });
@@ -320,6 +359,7 @@ impl CobaltAppView {
                 initial_session.clone(),
                 on_open_workspace,
                 on_sign_out.clone(),
+                window,
                 cx,
             )
         });

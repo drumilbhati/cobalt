@@ -177,12 +177,14 @@ pub struct WorkspaceView {
     show_console: bool,
     show_inspector: bool,
     running_tests: bool,
+    archiving: bool,
     last_test_run: Option<PublicTestRunResult>,
     lsp_status: LspStatusSnapshot,
     status_message: String,
     _diff_task: Option<Task<()>>,
     _lsp_poll_task: Option<Task<()>>,
     _test_task: Option<Task<()>>,
+    _archive_task: Option<Task<()>>,
     on_back_to_catalog: BackToCatalogCallback,
     on_sign_out: SignOutCallback,
 }
@@ -224,12 +226,14 @@ impl WorkspaceView {
             show_console: false,
             show_inspector: true,
             running_tests: false,
+            archiving: false,
             last_test_run: None,
             lsp_status: LspStatusSnapshot::default(),
             status_message: "Workspace ready".to_string(),
             _diff_task: None,
             _lsp_poll_task: None,
             _test_task: None,
+            _archive_task: None,
             on_back_to_catalog,
             on_sign_out,
         };
@@ -252,6 +256,7 @@ impl WorkspaceView {
         self.open_tabs.clear();
         self.last_test_run = None;
         self.running_tests = false;
+        self.archiving = false;
 
         let tree_items = build_file_tree(&model.files);
         self.tree_state.update(cx, |tree, cx| {
@@ -262,23 +267,43 @@ impl WorkspaceView {
         let initial_content = model.active_file_content.clone();
         let initial_diff = model.unified_diff.clone();
         let ws_id = model.workspace_id.clone();
+        let pref_cli = model.preferred_cli_id.clone();
+        let trigger_cmd = model.scaffold_trigger_command.clone();
+        let is_scaffolding = model.scaffolding;
 
         self.model = model;
         self.apply_patch_to_diff_state(&initial_diff, cx);
 
         self.terminal_view.update(cx, |term, cx| {
-            term.set_workspace(ws_id, cx);
+            let pref_opt = (!pref_cli.is_empty()).then_some(pref_cli.as_str());
+            term.set_workspace_with_cli(ws_id.clone(), pref_opt, trigger_cmd, cx);
         });
 
-        if !initial_file.is_empty() {
-            self.activate_buffer_with_content(initial_file, initial_content, window, cx);
+        if !ws_id.is_empty() {
             self.start_lsp_poll_loop(window, cx);
+        }
+
+        if !initial_file.is_empty() {
+            let is_md = is_markdown_path(&initial_file);
+            self.activate_buffer_with_content(initial_file, initial_content, window, cx);
+            if is_md {
+                self.center_mode = CenterMode::Preview;
+            }
         } else {
             self.active_file.clear();
             self.lsp_status = LspStatusSnapshot::default();
+            if is_scaffolding {
+                self.left_tab = LeftRailTab::Spec;
+                let term_focus = self.terminal_view.read(cx).focus_handle();
+                window.focus(&term_focus, cx);
+            }
         }
 
-        self.status_message = "Workspace hydrated".to_string();
+        self.status_message = if is_scaffolding {
+            "Scaffolding starter repo via local AI CLI...".to_string()
+        } else {
+            "Workspace hydrated".to_string()
+        };
         cx.notify();
     }
 
@@ -756,6 +781,81 @@ impl WorkspaceView {
         }));
     }
 
+    fn handle_finalize_scaffold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.archiving || self.model.workspace_id.is_empty() {
+            return;
+        }
+        self.archiving = true;
+        self.status_message = "Locking starter snapshot & uploading to MinIO...".to_string();
+        cx.notify();
+
+        let handler = self.workspace_handler.clone();
+        let ws_id = self.model.workspace_id.clone();
+        let token = self
+            .session
+            .as_ref()
+            .map(|s| s.access_token.clone())
+            .unwrap_or_default();
+
+        self._archive_task = Some(cx.spawn_in(window, async move |this, window| {
+            let res = window
+                .background_executor()
+                .spawn(async move { handler.finalize_scaffold_and_archive(&token, &ws_id) })
+                .await;
+
+            let _ = this.update_in(window, |this, window, cx| {
+                this.archiving = false;
+                match res {
+                    Ok(model) => {
+                        this.load_model(model, window, cx);
+                        this.left_tab = LeftRailTab::Files;
+                        this.status_message =
+                            "Starter repo locked & archived to MinIO — ready to solve".to_string();
+                    }
+                    Err(err) => {
+                        this.status_message = format!("Failed finalizing scaffold: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn handle_submit_solution(&mut self, cx: &mut Context<Self>) {
+        if self.archiving || self.model.workspace_id.is_empty() {
+            return;
+        }
+        self.save_all_dirty_buffers(cx);
+        self.archiving = true;
+        self.status_message = "Saving solution archive & diff to MinIO...".to_string();
+        cx.notify();
+
+        let handler = self.workspace_handler.clone();
+        let ws_id = self.model.workspace_id.clone();
+        let tests_passed = self.last_test_run.as_ref().map(|r| r.passed);
+        let token = self
+            .session
+            .as_ref()
+            .map(|s| s.access_token.clone())
+            .unwrap_or_default();
+
+        self._archive_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { handler.save_solution_archive(&token, &ws_id, tests_passed) })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.archiving = false;
+                match res {
+                    Ok(msg) => this.status_message = msg,
+                    Err(err) => this.status_message = format!("Failed archiving solution: {err}"),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let subtle_toggle_on = ButtonCustomVariant::new(cx)
             .color(colors::bg_hover())
@@ -816,21 +916,33 @@ impl WorkspaceView {
                     ),
             )
             .child(
-                // Center: Monospace countdown timer with tabular numerals
+                // Center: Scaffolding status or Monospace countdown timer with tabular numerals
                 div()
                     .flex_shrink_0()
                     .px(space::S3)
                     .py(px(2.))
                     .rounded(radius::SM)
-                    .bg(colors::bg_elevated())
+                    .bg(if self.model.scaffolding {
+                        colors::accent_tint()
+                    } else {
+                        colors::bg_elevated()
+                    })
                     .border_1()
-                    .border_color(colors::border_subtle())
+                    .border_color(if self.model.scaffolding {
+                        colors::accent()
+                    } else {
+                        colors::border_subtle()
+                    })
                     .font_family(cx.theme().mono_font_family.clone())
                     .font_features(type_scale::tabular_nums())
                     .text_size(type_scale::CONTROL)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors::text_primary())
-                    .child(self.model.time_remaining_label.clone()),
+                    .child(if self.model.scaffolding {
+                        "SCAFFOLDING".to_string()
+                    } else {
+                        self.model.time_remaining_label.clone()
+                    }),
             )
             .child(
                 // Right: Pane toggles + Sign Out + Run Tests + Submit
@@ -907,37 +1019,76 @@ impl WorkspaceView {
                                 });
                             })),
                     )
-                    .child(
-                        Button::new("run-public-tests")
-                            .xsmall()
-                            .custom(secondary_btn)
-                            .rounded(radius::SM)
-                            .border_1()
-                            .border_color(colors::border_subtle())
-                            .disabled(self.running_tests)
-                            .label(if self.running_tests {
-                                "Running..."
-                            } else {
-                                "Run Tests"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.handle_run_public_tests(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("submit-grading")
-                            .xsmall()
-                            .primary()
-                            .rounded(radius::SM)
-                            .label("Submit")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_all_dirty_buffers(cx);
-                                this.status_message =
-                                    "Patch & provenance signed — ready for sandbox grading"
-                                        .to_string();
-                                cx.notify();
-                            })),
-                    ),
+                    .when(self.model.scaffolding, |row| {
+                        let resend_cmd = self.model.scaffold_trigger_command.clone();
+                        row.when_some(resend_cmd, |row, cmd| {
+                            row.child(
+                                Button::new("resend-scaffold-prompt")
+                                    .xsmall()
+                                    .custom(secondary_btn)
+                                    .rounded(radius::SM)
+                                    .border_1()
+                                    .border_color(colors::border_subtle())
+                                    .disabled(self.archiving)
+                                    .label("Re-send Prompt")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.terminal_view.read(cx).send_line(&cmd);
+                                        this.status_message =
+                                            "Re-sent scaffold prompt to AI Terminal".to_string();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("lock-starter")
+                                .xsmall()
+                                .primary()
+                                .rounded(radius::SM)
+                                .disabled(self.archiving)
+                                .label(if self.archiving {
+                                    "Archiving..."
+                                } else {
+                                    "Lock Starter & Start"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.handle_finalize_scaffold(window, cx);
+                                })),
+                        )
+                    })
+                    .when(!self.model.scaffolding, |row| {
+                        row.child(
+                            Button::new("run-public-tests")
+                                .xsmall()
+                                .custom(secondary_btn)
+                                .rounded(radius::SM)
+                                .border_1()
+                                .border_color(colors::border_subtle())
+                                .disabled(self.running_tests || self.archiving)
+                                .label(if self.running_tests {
+                                    "Running..."
+                                } else {
+                                    "Run Tests"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.handle_run_public_tests(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("submit-grading")
+                                .xsmall()
+                                .primary()
+                                .rounded(radius::SM)
+                                .disabled(self.archiving)
+                                .label(if self.archiving {
+                                    "Saving..."
+                                } else {
+                                    "Save & Submit"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.handle_submit_solution(cx);
+                                })),
+                        )
+                    }),
             )
     }
 

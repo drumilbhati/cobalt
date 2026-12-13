@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = "0.8"
+base64.workspace = true
 chrono.workspace = true
 cobalt-protocol = { path = "../../crates/cobalt-protocol" }
 dotenvy = "0.15"
