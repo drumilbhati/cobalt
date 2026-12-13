@@ -236,7 +236,7 @@ fn default_shell_spec() -> (String, String, Vec<String>) {
                 Vec::new(),
             );
         }
-        return ("cmd.exe".to_string(), "Shell".to_string(), Vec::new());
+        ("cmd.exe".to_string(), "Shell".to_string(), Vec::new())
     }
     #[cfg(not(windows))]
     {
@@ -686,17 +686,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
