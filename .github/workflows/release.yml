@@ -23,14 +23,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS (Apple Silicon)
+          - label: macOS (Apple Silicon .dmg)
             os: macos-latest
             artifact_name: cobalt-macos-arm64
-          - label: Windows (x86_64)
+          - label: Windows (x86_64 .exe)
             os: windows-latest
             artifact_name: cobalt-windows-x86_64
-          - label: Linux (x86_64)
-            os: ubuntu-latest
+          - label: Linux (Ubuntu 22.04+ .deb & binary)
+            os: ubuntu-22.04
             artifact_name: cobalt-linux-x86_64
 
     steps:
@@ -53,22 +53,22 @@ jobs:
       - name: Build release binary (`cobalt-app`)
         run: cargo build --release --locked -p cobalt-app
 
-      - name: Package macOS executable & Cobalt.app bundle
+      - name: Package macOS .dmg and .app bundle
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          mkdir -p dist/Cobalt.app/Contents/MacOS dist/Cobalt.app/Contents/Resources
-          cp target/release/cobalt-app dist/Cobalt.app/Contents/MacOS/cobalt-app
-          chmod +x dist/Cobalt.app/Contents/MacOS/cobalt-app
-          cp crates/cobalt-app/assets/Info.plist dist/Cobalt.app/Contents/Info.plist
-          cp crates/cobalt-app/assets/Cobalt.icns dist/Cobalt.app/Contents/Resources/Cobalt.icns
-          codesign --force --deep --sign - dist/Cobalt.app
-          ditto -c -k --sequesterRsrc --keepParent dist/Cobalt.app dist/Cobalt-macos-arm64.app.zip
-          cp target/release/cobalt-app dist/cobalt-macos-arm64
-          chmod +x dist/cobalt-macos-arm64
-          rm -rf dist/Cobalt.app
+          mkdir -p dist/dmg_stage/Cobalt.app/Contents/MacOS dist/dmg_stage/Cobalt.app/Contents/Resources
+          cp target/release/cobalt-app dist/dmg_stage/Cobalt.app/Contents/MacOS/cobalt-app
+          chmod +x dist/dmg_stage/Cobalt.app/Contents/MacOS/cobalt-app
+          cp crates/cobalt-app/assets/Info.plist dist/dmg_stage/Cobalt.app/Contents/Info.plist
+          cp crates/cobalt-app/assets/Cobalt.icns dist/dmg_stage/Cobalt.app/Contents/Resources/Cobalt.icns
+          codesign --force --deep --sign - dist/dmg_stage/Cobalt.app
+          ditto -c -k --sequesterRsrc --keepParent dist/dmg_stage/Cobalt.app dist/Cobalt-macos-arm64.app.zip
+          ln -s /Applications dist/dmg_stage/Applications
+          hdiutil create -volname "Cobalt" -srcfolder dist/dmg_stage -ov -format UDZO dist/Cobalt-macos-arm64.dmg
+          rm -rf dist/dmg_stage
 
-      - name: Package Windows executable
+      - name: Package Windows .exe
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -76,10 +76,28 @@ jobs:
           Copy-Item target/release/cobalt-app.exe dist/cobalt-windows-x86_64.exe
           Compress-Archive -Path dist/cobalt-windows-x86_64.exe -DestinationPath dist/cobalt-windows-x86_64.zip -Force
 
-      - name: Package Linux executable
+      - name: Package Ubuntu/Debian .deb and portable tarball
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          mkdir -p dist/deb/DEBIAN dist/deb/usr/bin dist/deb/usr/share/applications dist/deb/usr/share/icons/hicolor/512x512/apps
+          cp target/release/cobalt-app dist/deb/usr/bin/cobalt-app
+          chmod 0755 dist/deb/usr/bin/cobalt-app
+          cp crates/cobalt-app/assets/cobalt.desktop dist/deb/usr/share/applications/cobalt.desktop
+          cp crates/cobalt-ui/assets/cobalt-icon-512.png dist/deb/usr/share/icons/hicolor/512x512/apps/cobalt.png
+          printf '%s\n' \
+            'Package: cobalt' \
+            'Version: 0.1.0' \
+            'Section: devel' \
+            'Priority: optional' \
+            'Architecture: amd64' \
+            'Maintainer: Cobalt <noreply@cobalt.dev>' \
+            'Depends: libasound2, libfontconfig1, libfreetype6, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcb1, libvulkan1' \
+            'Description: AI-Assisted Coding Assessment & Practice Platform' \
+            > dist/deb/DEBIAN/control
+          dpkg-deb --build --root-owner-group dist/deb dist/cobalt-linux-amd64.deb
+          rm -rf dist/deb
+
           mkdir -p dist/pkg
           cp target/release/cobalt-app dist/cobalt-linux-x86_64
           chmod +x dist/cobalt-linux-x86_64
