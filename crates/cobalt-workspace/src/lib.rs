@@ -89,10 +89,37 @@ impl ProblemWorkspace {
         Ok(files)
     }
 
+    fn resolve_safe_path(&self, rel_path: impl AsRef<Path>) -> Result<PathBuf> {
+        let rel = rel_path.as_ref();
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            bail!("invalid workspace-relative path: {}", rel.display());
+        }
+        Ok(self.root.join(rel))
+    }
+
     /// Reads a file relative to the workspace root.
     pub fn read_file(&self, rel_path: impl AsRef<Path>) -> Result<String> {
-        let full = self.root.join(rel_path.as_ref());
+        let full = self.resolve_safe_path(rel_path)?;
         std::fs::read_to_string(&full).with_context(|| format!("failed to read {}", full.display()))
+    }
+
+    /// Writes a file relative to the workspace root, creating parent directories as needed.
+    pub fn write_file(&self, rel_path: impl AsRef<Path>, content: &str) -> Result<()> {
+        let full = self.resolve_safe_path(rel_path)?;
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full, content)
+            .with_context(|| format!("failed to write {}", full.display()))
     }
 
     /// Captures a lightweight git tree object hash (`git write-tree` on a temp
@@ -250,6 +277,29 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> 
     Ok(())
 }
 
+/// Copies a starter problem directory into `dst`, skipping `.git` and build artifacts.
+pub fn copy_template_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(
+            name,
+            ".git" | "target" | "node_modules" | "__pycache__" | ".venv" | "dist" | "build"
+        ) {
+            continue;
+        }
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_template_dir(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,11 +333,9 @@ public_test_command = ["echo", "ok"]
         assert_eq!(ws.manifest().id, "sample-race");
         let snap1 = ws.capture_tree_snapshot().unwrap();
 
-        std::fs::write(
-            dir.path().join("src/lib.rs"),
-            "pub fn value() -> i32 { 42 }\n",
-        )
-        .unwrap();
+        ws.write_file("src/lib.rs", "pub fn value() -> i32 { 42 }\n")
+            .unwrap();
+        assert!(ws.write_file("../escape.txt", "nope").is_err());
         let snap2 = ws.capture_tree_snapshot().unwrap();
         assert_ne!(snap1, snap2);
 

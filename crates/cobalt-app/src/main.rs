@@ -5,9 +5,9 @@
 //! downloads and verifies problem `.tar.gz` bundles from MinIO, and launches
 //! the GPUI shell.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use cobalt_api::ControlPlaneClient;
@@ -18,9 +18,11 @@ use cobalt_protocol::{
     AuthSession, OAuthProvider, ProblemLanguageOption, ProblemManifest, ProblemSummary,
 };
 use cobalt_provenance::ProvenanceEngine;
-use cobalt_ui::{AuthHandler, CatalogHandler, WorkspaceViewModel};
+use cobalt_ui::{
+    AuthHandler, CatalogHandler, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel,
+};
 use cobalt_workspace::bundle::{default_workspace_cache_root, hydrate_from_tar_gz};
-use cobalt_workspace::ProblemWorkspace;
+use cobalt_workspace::{copy_template_dir, ProblemWorkspace};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
@@ -117,6 +119,7 @@ impl AuthHandler for AppAuthHandler {
 struct AppCatalogHandler {
     client: Option<ControlPlaneClient>,
     runtime: Arc<Runtime>,
+    workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
 }
 
 impl CatalogHandler for AppCatalogHandler {
@@ -161,7 +164,7 @@ impl CatalogHandler for AppCatalogHandler {
             None => {
                 let slug_root = PathBuf::from("problems").join(&problem.slug);
                 let lang_dir = slug_root.join("languages").join(&language);
-                let dir = if lang_dir.join("cobalt.problem.toml").exists() {
+                let source_dir = if lang_dir.join("cobalt.problem.toml").exists() {
                     if !lang_dir.join("PROBLEM.md").exists()
                         && slug_root.join("PROBLEM.md").is_file()
                     {
@@ -172,8 +175,14 @@ impl CatalogHandler for AppCatalogHandler {
                 } else {
                     slug_root
                 };
-                let ws = ProblemWorkspace::open(&dir).map_err(|e| format!("{e:#}"))?;
-                (Uuid::new_v4(), ws)
+                let session_id = Uuid::new_v4();
+                let cache_dir = default_workspace_cache_root().join(session_id.to_string());
+                copy_template_dir(&source_dir, &cache_dir).map_err(|e| format!("{e:#}"))?;
+                if let Some(ref brief) = shared_brief_override {
+                    let _ = std::fs::write(cache_dir.join("PROBLEM.md"), brief);
+                }
+                let ws = ProblemWorkspace::open(&cache_dir).map_err(|e| format!("{e:#}"))?;
+                (session_id, ws)
             }
         };
 
@@ -182,7 +191,84 @@ impl CatalogHandler for AppCatalogHandler {
         if let Some(brief) = shared_brief_override {
             model.brief_markdown = brief;
         }
+        self.workspaces
+            .lock()
+            .expect("workspace registry poisoned")
+            .insert(model.workspace_id.clone(), workspace);
         Ok(model)
+    }
+}
+
+struct AppWorkspaceHandler {
+    runtime: Arc<Runtime>,
+    workspaces: Arc<Mutex<HashMap<String, ProblemWorkspace>>>,
+}
+
+impl AppWorkspaceHandler {
+    fn get_workspace(&self, workspace_id: &str) -> std::result::Result<ProblemWorkspace, String> {
+        self.workspaces
+            .lock()
+            .expect("workspace registry poisoned")
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| format!("Workspace `{workspace_id}` not loaded"))
+    }
+}
+
+impl WorkspaceHandler for AppWorkspaceHandler {
+    fn read_file(&self, workspace_id: &str, rel_path: &str) -> std::result::Result<String, String> {
+        let ws = self.get_workspace(workspace_id)?;
+        ws.read_file(rel_path).map_err(|e| format!("{e:#}"))
+    }
+
+    fn write_file(
+        &self,
+        workspace_id: &str,
+        rel_path: &str,
+        content: &str,
+    ) -> std::result::Result<(), String> {
+        let ws = self.get_workspace(workspace_id)?;
+        ws.write_file(rel_path, content)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    fn refresh_diff(&self, workspace_id: &str) -> std::result::Result<String, String> {
+        let ws = self.get_workspace(workspace_id)?;
+        ws.generate_unified_patch().map_err(|e| format!("{e:#}"))
+    }
+
+    fn run_public_tests(
+        &self,
+        workspace_id: &str,
+    ) -> std::result::Result<PublicTestRunResult, String> {
+        let ws = self.get_workspace(workspace_id)?;
+        let run = self
+            .runtime
+            .block_on(ws.run_public_tests())
+            .map_err(|e| format!("{e:#}"))?;
+        let mut combined = String::new();
+        if !run.stdout.trim().is_empty() {
+            combined.push_str(run.stdout.trim_end());
+        }
+        if !run.stderr.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(run.stderr.trim_end());
+        }
+        if combined.is_empty() {
+            combined = if run.passed {
+                "All public tests passed.".to_string()
+            } else {
+                "Test process exited with no output.".to_string()
+            };
+        }
+        Ok(PublicTestRunResult {
+            passed: run.passed,
+            exit_code: run.exit_code,
+            output: combined,
+            duration_ms: run.duration_ms,
+        })
     }
 }
 
@@ -219,6 +305,7 @@ fn build_workspace_view_model(
     let unified_diff = workspace.generate_unified_patch().unwrap_or_default();
 
     Ok(WorkspaceViewModel {
+        workspace_id: session_id.to_string(),
         problem_title: workspace.manifest().title.clone(),
         language: workspace.manifest().language.clone(),
         time_remaining_label: format!("{}:00", workspace.manifest().time_limit_minutes),
@@ -344,9 +431,17 @@ fn main() -> Result<()> {
         None => AuthDispatcher::LocalDev(AuthManager::new(store, LocalDevAuthBackend)),
     };
 
+    let workspaces = Arc::new(Mutex::new(HashMap::new()));
+
     let catalog_handler = Arc::new(AppCatalogHandler {
         client: api_url.as_ref().map(ControlPlaneClient::new),
         runtime: runtime.clone(),
+        workspaces: workspaces.clone(),
+    });
+
+    let workspace_handler = Arc::new(AppWorkspaceHandler {
+        runtime: runtime.clone(),
+        workspaces,
     });
 
     let auth_handler = Arc::new(AppAuthHandler {
@@ -356,6 +451,11 @@ fn main() -> Result<()> {
     });
     let initial_session = auth_handler.restore_session();
 
-    cobalt_ui::run_desktop_app(initial_session, auth_handler, catalog_handler);
+    cobalt_ui::run_desktop_app(
+        initial_session,
+        auth_handler,
+        catalog_handler,
+        workspace_handler,
+    );
     Ok(())
 }

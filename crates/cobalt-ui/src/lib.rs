@@ -42,9 +42,27 @@ pub trait CatalogHandler: Send + Sync + 'static {
     ) -> Result<WorkspaceViewModel, String>;
 }
 
+/// Result returned by running a workspace's configured public test suite.
+#[derive(Debug, Clone, Default)]
+pub struct PublicTestRunResult {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub duration_ms: u64,
+}
+
+/// Callback bridge for reading/writing workspace files, refreshing diffs, and running tests.
+pub trait WorkspaceHandler: Send + Sync + 'static {
+    fn read_file(&self, workspace_id: &str, rel_path: &str) -> Result<String, String>;
+    fn write_file(&self, workspace_id: &str, rel_path: &str, content: &str) -> Result<(), String>;
+    fn refresh_diff(&self, workspace_id: &str) -> Result<String, String>;
+    fn run_public_tests(&self, workspace_id: &str) -> Result<PublicTestRunResult, String>;
+}
+
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceViewModel {
+    pub workspace_id: String,
     pub problem_title: String,
     pub language: String,
     pub time_remaining_label: String,
@@ -71,6 +89,7 @@ impl CobaltAppView {
         initial_session: Option<AuthSession>,
         auth_handler: Arc<dyn AuthHandler>,
         catalog_handler: Arc<dyn CatalogHandler>,
+        workspace_handler: Arc<dyn WorkspaceHandler>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -147,6 +166,7 @@ impl CobaltAppView {
             WorkspaceView::new(
                 WorkspaceViewModel::default(),
                 initial_session.clone(),
+                workspace_handler,
                 on_back_to_catalog,
                 on_sign_out,
                 window,
@@ -181,6 +201,7 @@ pub fn run_desktop_app(
     initial_session: Option<AuthSession>,
     auth_handler: Arc<dyn AuthHandler>,
     catalog_handler: Arc<dyn CatalogHandler>,
+    workspace_handler: Arc<dyn WorkspaceHandler>,
 ) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -191,7 +212,7 @@ pub fn run_desktop_app(
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1360.), px(860.)),
+                    size(px(1440.), px(900.)),
                     cx,
                 ))),
                 ..Default::default()
@@ -200,9 +221,10 @@ pub fn run_desktop_app(
             let session = initial_session.clone();
             let auth = auth_handler.clone();
             let catalog = catalog_handler.clone();
+            let workspace = workspace_handler.clone();
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| CobaltAppView::new(session, auth, catalog, window, cx))
+                cx.new(|cx| CobaltAppView::new(session, auth, catalog, workspace, window, cx))
             })
             .detach_and_log_err(cx);
         });
