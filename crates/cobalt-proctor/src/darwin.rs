@@ -52,8 +52,7 @@ impl ProctorProvider for DarwinProctorProvider {
 
     fn sample_metadata(&self) -> Result<ProctorSample> {
         let display_count = active_display_count();
-        let active_app = frontmost_app_name();
-        let cobalt_in_focus = active_app.to_ascii_lowercase().contains("cobalt");
+        let (active_app, cobalt_in_focus) = frontmost_app_info();
         let running_processes = running_process_names();
 
         Ok(ProctorSample {
@@ -100,22 +99,27 @@ fn active_display_count() -> u32 {
     }
 }
 
-fn frontmost_app_name() -> String {
-    let Ok(out) = Command::new("/usr/bin/lsappinfo")
-        .args(["info", "-only", "name", "-app", "front"])
-        .output()
-    else {
-        return "Unknown".to_string();
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // Output format: `"LSDisplayName"="Cobalt"`
-    if let Some((_, rhs)) = stdout.split_once('=') {
-        let trimmed = rhs.trim().trim_matches('"');
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+fn frontmost_app_info() -> (String, bool) {
+    use objc2_app_kit::NSWorkspace;
+
+    let ws = NSWorkspace::sharedWorkspace();
+    if let Some(app) = ws.frontmostApplication() {
+        let pid_matches = app.processIdentifier() == std::process::id() as i32;
+        let name = app
+            .localizedName()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if pid_matches {
+                    "Cobalt".to_string()
+                } else {
+                    "Unknown".to_string()
+                }
+            });
+        let in_focus = pid_matches || name.to_ascii_lowercase().contains("cobalt");
+        return (name, in_focus);
     }
-    "Unknown".to_string()
+    ("Unknown".to_string(), false)
 }
 
 fn running_process_names() -> Vec<String> {

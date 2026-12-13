@@ -1105,6 +1105,8 @@ dependencies = [
  "cobalt-protocol",
  "hex",
  "image",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde",
  "sha2 0.10.9",
  "tempfile",
