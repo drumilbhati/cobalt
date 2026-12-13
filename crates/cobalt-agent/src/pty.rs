@@ -304,10 +304,11 @@ impl PtySession {
             .master
             .try_clone_reader()
             .context("failed cloning PTY master reader")?;
-        let writer = pair
-            .master
-            .take_writer()
-            .context("failed acquiring PTY master writer")?;
+        let writer = Arc::new(Mutex::new(
+            pair.master
+                .take_writer()
+                .context("failed acquiring PTY master writer")?,
+        ));
 
         let nz_rows = NonZeroU16::new(rows).expect("rows clamped >= 6");
         let nz_cols = NonZeroU16::new(cols).expect("cols clamped >= 20");
@@ -324,6 +325,7 @@ impl PtySession {
         let child_arc: Arc<Mutex<Box<dyn Child + Send + Sync>>> = Arc::new(Mutex::new(child));
 
         let parser_bg = parser.clone();
+        let writer_bg = writer.clone();
         let gen_bg = generation.clone();
         let out_ms_bg = last_output_ms.clone();
         let exited_bg = exited.clone();
@@ -339,8 +341,21 @@ impl PtySession {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Ok(mut p) = parser_bg.lock() {
+                            let dsr_pos = if let Ok(mut p) = parser_bg.lock() {
                                 p.process(&buf[..n]);
+                                buf[..n]
+                                    .windows(4)
+                                    .any(|w| w == b"\x1b[6n")
+                                    .then(|| p.screen().cursor_position())
+                            } else {
+                                None
+                            };
+                            if let Some((row, col)) = dsr_pos {
+                                if let Ok(mut w) = writer_bg.lock() {
+                                    let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+                                    let _ = w.write_all(reply.as_bytes());
+                                    let _ = w.flush();
+                                }
                             }
                             out_ms_bg.store(now_epoch_ms(), Ordering::Relaxed);
                             gen_bg.fetch_add(1, Ordering::Relaxed);
@@ -367,7 +382,7 @@ impl PtySession {
             cli_id: cli.id.clone(),
             cli_label: cli.label.clone(),
             master: Arc::new(Mutex::new(pair.master)),
-            writer: Arc::new(Mutex::new(writer)),
+            writer,
             child: child_arc,
             parser,
             generation,
@@ -709,12 +724,15 @@ mod tests {
             .start_session("ws-pty-test", dir.path(), "shell", 24, 80)
             .unwrap();
 
+        std::thread::sleep(Duration::from_millis(150));
         manager
             .write_bytes("ws-pty-test", b"echo COBALT_PTY_OK\r\n")
             .unwrap();
 
         let mut saw_marker = false;
         let mut cli_label = String::new();
+        let mut last_text = String::new();
+        let mut last_exited = false;
         for attempt in 0..100 {
             std::thread::sleep(Duration::from_millis(100));
             if attempt == 30 && !saw_marker {
@@ -722,20 +740,24 @@ mod tests {
             }
             if let Some(snap) = manager.snapshot("ws-pty-test", 0) {
                 cli_label = snap.cli_label.clone();
-                let text: String = snap
+                last_exited = snap.exited;
+                last_text = snap
                     .rows
                     .iter()
                     .map(|r| r.spans.iter().map(|s| s.text.as_str()).collect::<String>())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if text.contains("COBALT_PTY_OK") {
+                if last_text.contains("COBALT_PTY_OK") {
                     saw_marker = true;
                     break;
                 }
             }
         }
 
-        assert!(saw_marker, "expected PTY output to contain COBALT_PTY_OK");
+        assert!(
+            saw_marker,
+            "expected PTY output to contain COBALT_PTY_OK (exited={last_exited}):\n{last_text}"
+        );
         assert!(manager.had_recent_output("ws-pty-test", Duration::from_secs(5)));
 
         // Regression test: scrolling back past screen height must never panic on underflow.
