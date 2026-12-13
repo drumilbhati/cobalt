@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Outer macOS-aligned squircle tile (824x824 centered inside 1024x1024 safe margin) -->
+  <rect x="100" y="100" width="824" height="824" rx="184" ry="184" fill="#0E1015" stroke="#222633" stroke-width="10"/>
+  <!-- Inner elevated periodic tile matching theme::periodic_tile_mark() -->
+  <rect x="132" y="132" width="760" height="760" rx="154" ry="154" fill="#14171F" stroke="#32384A" stroke-width="14"/>
+  <!-- Atomic number 27 -->
+  <text x="802" y="294" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', sans-serif" font-size="136" font-weight="600" fill="#5E6573">27</text>
+  <!-- Element symbol Co -->
+  <text x="512" y="676" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', sans-serif" font-size="410" font-weight="700" letter-spacing="-14" fill="#3B82F6">Co</text>
+</svg>

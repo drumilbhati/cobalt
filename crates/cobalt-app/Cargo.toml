@@ -4,6 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[package.metadata.packager]
+product-name = "Cobalt"
+identifier = "dev.cobalt.desktop"
+icons = [
+    "assets/Cobalt.icns",
+    "assets/cobalt.ico",
+    "assets/cobalt-icon-1024.png",
+]
+
+[package.metadata.packager.macos]
+info-plist-path = "assets/Info.plist"
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

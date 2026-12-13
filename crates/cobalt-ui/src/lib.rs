@@ -3,6 +3,7 @@
 //! All direct `gpui-kit` / `gpui` imports live strictly inside this crate so
 //! pre-1.0 upstream API churn never leaks into feature or domain crates.
 
+mod app_icon;
 mod auth_view;
 mod catalog_view;
 mod terminal_view;
@@ -409,6 +410,7 @@ pub fn run_desktop_app(
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            app_icon::install_app_icon();
             cx.bind_keys([KeyBinding::new(
                 "ctrl-space",
                 gpui_kit::component::input::ShowCompletions,
