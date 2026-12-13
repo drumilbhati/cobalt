@@ -43,7 +43,10 @@ use crate::terminal_view::TerminalView;
 use crate::theme::{
     colors, layout, periodic_tile_mark, radius, space, type_scale, vertical_divider,
 };
-use crate::{LspStatusSnapshot, PublicTestRunResult, WorkspaceHandler, WorkspaceViewModel};
+use crate::{
+    LspStatusSnapshot, ProctorSnapshotItemDto, PublicTestRunResult, SubmissionReportDto,
+    WorkspaceHandler, WorkspaceViewModel,
+};
 
 type SignOutCallback = Rc<dyn Fn(&mut App)>;
 type BackToCatalogCallback = Rc<dyn Fn(&mut App)>;
@@ -178,6 +181,10 @@ pub struct WorkspaceView {
     show_inspector: bool,
     running_tests: bool,
     archiving: bool,
+    submitted: bool,
+    submission_report: Option<SubmissionReportDto>,
+    show_report_modal: bool,
+    live_proctor_snapshots: Vec<ProctorSnapshotItemDto>,
     last_test_run: Option<PublicTestRunResult>,
     lsp_status: LspStatusSnapshot,
     proctor_status_label: String,
@@ -232,6 +239,10 @@ impl WorkspaceView {
             show_inspector: true,
             running_tests: false,
             archiving: false,
+            submitted: false,
+            submission_report: None,
+            show_report_modal: false,
+            live_proctor_snapshots: Vec::new(),
             last_test_run: None,
             lsp_status: LspStatusSnapshot::default(),
             proctor_status_label: String::new(),
@@ -267,6 +278,10 @@ impl WorkspaceView {
         self.last_test_run = None;
         self.running_tests = false;
         self.archiving = false;
+        self.submitted = false;
+        self.submission_report = None;
+        self.show_report_modal = false;
+        self.live_proctor_snapshots.clear();
         self.proctor_status_label = model.proctor_summary.clone();
         self.proctor_anomaly_count = 0;
         self.proctor_warning = None;
@@ -661,6 +676,10 @@ impl WorkspaceView {
                                     this.proctor_anomaly_count = tick.anomaly_count;
                                     changed = true;
                                 }
+                                if this.live_proctor_snapshots.len() != tick.snapshots.len() {
+                                    this.live_proctor_snapshots = tick.snapshots;
+                                    changed = true;
+                                }
                                 if let Some(warn_msg) = tick.latest_warning {
                                     if this.dismissed_warning.as_ref() != Some(&warn_msg)
                                         && this.proctor_warning.as_ref() != Some(&warn_msg)
@@ -877,17 +896,17 @@ impl WorkspaceView {
     }
 
     fn handle_submit_solution(&mut self, cx: &mut Context<Self>) {
-        if self.archiving || self.model.workspace_id.is_empty() {
+        if self.archiving || self.submitted || self.model.workspace_id.is_empty() {
             return;
         }
         self.save_all_dirty_buffers(cx);
         self.archiving = true;
-        self.status_message = "Saving solution archive & diff to MinIO...".to_string();
+        self.status_message = "Running tests & submitting solution...".to_string();
         cx.notify();
 
         let handler = self.workspace_handler.clone();
         let ws_id = self.model.workspace_id.clone();
-        let tests_passed = self.last_test_run.as_ref().map(|r| r.passed);
+        let existing_test_run = self.last_test_run.clone();
         let token = self
             .session
             .as_ref()
@@ -897,14 +916,39 @@ impl WorkspaceView {
         self._archive_task = Some(cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { handler.save_solution_archive(&token, &ws_id, tests_passed) })
+                .spawn(async move {
+                    let test_run = match existing_test_run {
+                        Some(run) => run,
+                        None => handler.run_public_tests(&ws_id).unwrap_or_else(|err| {
+                            PublicTestRunResult {
+                                passed: false,
+                                exit_code: None,
+                                output: err,
+                                duration_ms: 0,
+                            }
+                        }),
+                    };
+                    let mut report =
+                        handler.save_solution_archive(&token, &ws_id, Some(test_run.passed))?;
+                    report.test_duration_ms = test_run.duration_ms;
+                    report.test_output = test_run.output.clone();
+                    Ok::<(PublicTestRunResult, SubmissionReportDto), String>((test_run, report))
+                })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.archiving = false;
                 match res {
-                    Ok(msg) => this.status_message = msg,
-                    Err(err) => this.status_message = format!("Failed archiving solution: {err}"),
+                    Ok((test_run, report)) => {
+                        this.last_test_run = Some(test_run);
+                        this.submitted = true;
+                        this.status_message = report.archive_status_message.clone();
+                        this.submission_report = Some(report);
+                        this.show_report_modal = true;
+                    }
+                    Err(err) => {
+                        this.status_message = format!("Failed submitting solution: {err}");
+                    }
                 }
                 cx.notify();
             });
@@ -1128,21 +1172,46 @@ impl WorkspaceView {
                                     this.handle_run_public_tests(window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new("submit-grading")
-                                .xsmall()
-                                .primary()
-                                .rounded(radius::SM)
-                                .disabled(self.archiving)
-                                .label(if self.archiving {
-                                    "Saving..."
-                                } else {
-                                    "Save & Submit"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.handle_submit_solution(cx);
-                                })),
-                        )
+                        .when(!self.submitted, |r| {
+                            r.child(
+                                Button::new("submit-grading")
+                                    .xsmall()
+                                    .primary()
+                                    .rounded(radius::SM)
+                                    .disabled(self.archiving)
+                                    .label(if self.archiving {
+                                        "Submitting..."
+                                    } else {
+                                        "Submit"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.handle_submit_solution(cx);
+                                    })),
+                            )
+                        })
+                        .when(self.submitted, |r| {
+                            r.child(
+                                Button::new("view-submission-report")
+                                    .xsmall()
+                                    .primary()
+                                    .rounded(radius::SM)
+                                    .label("View Report")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_report_modal = true;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("submitted-badge")
+                                    .xsmall()
+                                    .custom(secondary_btn)
+                                    .rounded(radius::SM)
+                                    .border_1()
+                                    .border_color(colors::pass())
+                                    .disabled(true)
+                                    .label("Submitted"),
+                            )
+                        })
                     }),
             )
     }
@@ -1815,7 +1884,7 @@ impl WorkspaceView {
             )
     }
 
-    fn render_status_bar(&self, cx: &App) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (cursor_label, diag_counts) = match self.buffers.get(&self.active_file) {
             Some(buf) => {
                 let pos = buf.editor_state.read(cx).cursor_position();
@@ -1955,9 +2024,16 @@ impl WorkspaceView {
                         };
                         row.child(vertical_divider(11.)).child(
                             div()
+                                .id("proctor-status-trigger")
                                 .h_flex()
                                 .gap(px(6.))
                                 .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(colors::text_primary()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_report_modal = true;
+                                    cx.notify();
+                                }))
                                 .child(div().size(px(6.)).rounded_full().bg(dot_color))
                                 .child(label),
                         )
@@ -2056,6 +2132,7 @@ impl Render for WorkspaceView {
 
         div()
             .v_flex()
+            .relative()
             .size_full()
             .bg(colors::bg_chrome())
             .text_color(colors::text_primary())
@@ -2070,7 +2147,277 @@ impl Render for WorkspaceView {
                     .child(split),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.render_report_modal(cx), |root, modal| {
+                root.child(modal)
+            })
     }
+}
+
+impl WorkspaceView {
+    fn render_report_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.show_report_modal {
+            return None;
+        }
+
+        let snapshots = self
+            .submission_report
+            .as_ref()
+            .map(|r| r.proctor_snapshots.clone())
+            .unwrap_or_else(|| self.live_proctor_snapshots.clone());
+        let anomalies = self
+            .submission_report
+            .as_ref()
+            .map(|r| r.proctor_anomalies.clone())
+            .unwrap_or_default();
+
+        let secondary_btn = ButtonCustomVariant::new(cx)
+            .color(colors::bg_workspace())
+            .foreground(colors::text_primary())
+            .hover(colors::bg_hover())
+            .active(colors::border_subtle());
+
+        Some(
+            div()
+                .id("submission-report-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000B8))
+                .p(space::S5)
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .max_w(px(780.))
+                        .max_h(px(660.))
+                        .p(space::S5)
+                        .gap(space::S3)
+                        .rounded(radius::MD)
+                        .bg(colors::bg_elevated())
+                        .border_1()
+                        .border_color(colors::border_focus())
+                        .child(
+                            div()
+                                .h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(type_scale::SECTION_HEADER)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::text_primary())
+                                        .child(if self.submission_report.is_some() {
+                                            "Submission Score & Proctor Report"
+                                        } else {
+                                            "Live Proctor Snapshots & Integrity"
+                                        }),
+                                )
+                                .child(
+                                    Button::new("close-report-modal")
+                                        .xsmall()
+                                        .custom(secondary_btn)
+                                        .rounded(radius::SM)
+                                        .border_1()
+                                        .border_color(colors::border_subtle())
+                                        .label("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_report_modal = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .gap(space::S3)
+                                .overflow_y_scrollbar()
+                                .when_some(self.submission_report.as_ref(), |body, report| {
+                                    let pass_color = if report.tests_passed {
+                                        colors::pass()
+                                    } else {
+                                        colors::error()
+                                    };
+                                    body.child(
+                                        div()
+                                            .h_flex()
+                                            .w_full()
+                                            .gap(space::S2)
+                                            .child(score_card("TOTAL", format!("{:.0}/100", report.total_score), colors::accent(), cx))
+                                            .child(score_card("CORRECTNESS", format!("{:.0}/100", report.correctness_score), pass_color, cx))
+                                            .child(score_card("PROCESS", format!("{:.0}/100", report.process_score), colors::text_primary(), cx))
+                                            .child(score_card("INTEGRITY", format!("{:.0}/100", report.integrity_score), colors::text_primary(), cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .p(space::S3)
+                                            .rounded(radius::SM)
+                                            .bg(colors::bg_workspace())
+                                            .border_1()
+                                            .border_color(colors::border_subtle())
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .gap(space::S2)
+                                                    .items_center()
+                                                    .child(div().size(px(8.)).rounded_full().bg(pass_color))
+                                                    .child(
+                                                        div()
+                                                            .text_size(type_scale::BODY)
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(pass_color)
+                                                            .child(if report.tests_passed {
+                                                                format!("Public Tests Passed ({} ms)", report.test_duration_ms)
+                                                            } else {
+                                                                format!("Public Tests Failed ({} ms)", report.test_duration_ms)
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_size(type_scale::META)
+                                                    .text_color(colors::text_muted())
+                                                    .child(report.archive_status_message.clone()),
+                                            ),
+                                    )
+                                })
+                                .when(!anomalies.is_empty(), |body| {
+                                    body.child(
+                                        div()
+                                            .v_flex()
+                                            .p(space::S3)
+                                            .gap(space::S1)
+                                            .rounded(radius::SM)
+                                            .bg(colors::bg_workspace())
+                                            .border_1()
+                                            .border_color(colors::warning())
+                                            .child(
+                                                div()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_size(type_scale::META)
+                                                    .text_color(colors::warning())
+                                                    .child(format!("PROCTOR ANOMALIES ({})", anomalies.len())),
+                                            )
+                                            .children(anomalies.iter().map(|msg| {
+                                                div()
+                                                    .text_size(type_scale::CONTROL)
+                                                    .text_color(colors::text_secondary())
+                                                    .child(format!("• {msg}"))
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .gap(space::S2)
+                                        .child(
+                                            div()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(type_scale::META)
+                                                .text_color(colors::text_muted())
+                                                .child(format!("CAPTURED SCREEN SNAPSHOTS ({})", snapshots.len())),
+                                        )
+                                        .when(snapshots.is_empty(), |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .p(space::S3)
+                                                    .rounded(radius::SM)
+                                                    .bg(colors::bg_workspace())
+                                                    .border_1()
+                                                    .border_color(colors::border_subtle())
+                                                    .text_size(type_scale::CONTROL)
+                                                    .text_color(colors::text_secondary())
+                                                    .child(if self.model.proctor_enabled {
+                                                        "No snapshots captured yet. On macOS, ensure Screen Recording permission is enabled for the host app/terminal in System Settings -> Privacy & Security -> Screen Recording."
+                                                    } else {
+                                                        "Proctoring was not enabled for this session."
+                                                    }),
+                                            )
+                                        })
+                                        .when(!snapshots.is_empty(), |box_el| {
+                                            box_el.child(
+                                                div()
+                                                    .h_flex()
+                                                    .w_full()
+                                                    .flex_wrap()
+                                                    .gap(space::S2)
+                                                    .children(snapshots.iter().map(|snap| {
+                                                        div()
+                                                            .v_flex()
+                                                            .w(px(230.))
+                                                            .p(space::S2)
+                                                            .gap(space::S1)
+                                                            .rounded(radius::SM)
+                                                            .bg(colors::bg_workspace())
+                                                            .border_1()
+                                                            .border_color(colors::border_subtle())
+                                                            .child(
+                                                                img(snap.local_path.clone())
+                                                                    .w(px(214.))
+                                                                    .h(px(120.))
+                                                                    .rounded(radius::SM),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                                    .text_size(type_scale::META)
+                                                                    .text_color(colors::text_primary())
+                                                                    .child(snap.captured_at.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                                    .text_size(type_scale::META)
+                                                                    .text_color(colors::text_muted())
+                                                                    .child(format!(
+                                                                        "{} · {} disp",
+                                                                        snap.active_app, snap.display_count
+                                                                    )),
+                                                            )
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn score_card(label: &'static str, value: String, value_color: Hsla, cx: &App) -> Div {
+    div()
+        .v_flex()
+        .flex_1()
+        .p(space::S3)
+        .gap(px(2.))
+        .rounded(radius::SM)
+        .bg(colors::bg_workspace())
+        .border_1()
+        .border_color(colors::border_subtle())
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(type_scale::META)
+                .text_color(colors::text_muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .font_features(type_scale::tabular_nums())
+                .text_size(type_scale::SECTION_HEADER)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(value_color)
+                .child(value),
+        )
 }
 
 fn compute_diff_stats(patch: &str) -> DiffStats {

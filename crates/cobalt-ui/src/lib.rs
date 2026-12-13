@@ -10,6 +10,7 @@ mod terminal_view;
 pub mod theme;
 mod workspace_view;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -266,13 +267,22 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
         _access_token: &str,
         _workspace_id: &str,
         _tests_passed: Option<bool>,
-    ) -> Result<String, String> {
+    ) -> Result<SubmissionReportDto, String> {
         Err("Archive handler not configured".to_string())
     }
 
     fn poll_proctor(&self, _access_token: &str, _workspace_id: &str) -> ProctorTickDto {
         ProctorTickDto::default()
     }
+}
+
+/// Captured proctoring screenshot saved locally (and uploaded to Neon Object Storage).
+#[derive(Debug, Clone)]
+pub struct ProctorSnapshotItemDto {
+    pub local_path: PathBuf,
+    pub captured_at: String,
+    pub active_app: String,
+    pub display_count: u32,
 }
 
 /// Live proctoring telemetry summary returned to `WorkspaceView` on each poll tick.
@@ -283,6 +293,24 @@ pub struct ProctorTickDto {
     pub anomaly_count: usize,
     pub latest_warning: Option<String>,
     pub status_label: String,
+    pub snapshots: Vec<ProctorSnapshotItemDto>,
+}
+
+/// Final submission summary returned after archiving a solution once.
+#[derive(Debug, Clone)]
+pub struct SubmissionReportDto {
+    pub archive_status_message: String,
+    pub tests_passed: bool,
+    pub test_duration_ms: u64,
+    pub test_output: String,
+    pub correctness_score: f32,
+    pub process_score: f32,
+    pub integrity_score: f32,
+    pub total_score: f32,
+    pub provenance_summary: String,
+    pub proctor_enabled: bool,
+    pub proctor_anomalies: Vec<String>,
+    pub proctor_snapshots: Vec<ProctorSnapshotItemDto>,
 }
 
 /// Immutable view-model snapshot rendered by the Cobalt desktop shell.

@@ -26,15 +26,17 @@ use cobalt_auth::{
 use cobalt_lsp::{uri_to_path, LspManager, LspServerStatus};
 use cobalt_proctor::{default_proctor_provider, ProctorEngine, ProctorProvider};
 use cobalt_protocol::{
-    ArchiveBundleKind, AuthSession, OAuthProvider, ProblemArchetype, ProctorBatchRequest,
-    ProctorConfig, ProctorConsentRecord, ProctorPermissionStatus, ProctorSnapshotUploadRequest,
-    SaveSolutionArchiveRequest, SaveStarterArchiveRequest, SavedWorkspaceSummary, TopicDefinition,
+    ArchiveBundleKind, AuthSession, EditAttribution, OAuthProvider, ProblemArchetype,
+    ProctorBatchRequest, ProctorConfig, ProctorConsentRecord, ProctorPermissionStatus,
+    ProctorSnapshotUploadRequest, ProvenanceEvent, SaveSolutionArchiveRequest,
+    SaveStarterArchiveRequest, SavedWorkspaceSummary, ScoreBreakdown, TopicDefinition,
 };
 use cobalt_provenance::ProvenanceEngine;
 use cobalt_ui::{
-    AuthHandler, CatalogHandler, LspStatusSnapshot, ProctorTickDto, PublicTestRunResult,
-    TerminalCliOption, TerminalColorDto, TerminalRowDto, TerminalSnapshotDto, TerminalSpanDto,
-    WorkspaceChangesDto, WorkspaceHandler, WorkspaceViewModel,
+    AuthHandler, CatalogHandler, LspStatusSnapshot, ProctorSnapshotItemDto, ProctorTickDto,
+    PublicTestRunResult, SubmissionReportDto, TerminalCliOption, TerminalColorDto, TerminalRowDto,
+    TerminalSnapshotDto, TerminalSpanDto, WorkspaceChangesDto, WorkspaceHandler,
+    WorkspaceViewModel,
 };
 use cobalt_workspace::bundle::{
     default_workspace_cache_root, hydrate_from_tar_gz, hydrate_solution_archive, pack_dir_to_tar_gz,
@@ -140,12 +142,14 @@ struct LoadedWorkspace {
     difficulty: String,
     generator_cli: String,
     scaffolding: bool,
+    submitted: bool,
     workspace: ProblemWorkspace,
     watcher: Option<WorkspaceWatcher>,
     provenance: ProvenanceEngine,
     proctor: Option<ProctorEngine>,
     consent_uploaded: bool,
     last_snapshot_at: Option<Instant>,
+    snapshots: Vec<ProctorSnapshotItemDto>,
 }
 
 struct AppCatalogHandler {
@@ -256,12 +260,14 @@ impl CatalogHandler for AppCatalogHandler {
                     difficulty,
                     generator_cli: generator_cli_id,
                     scaffolding: true,
+                    submitted: false,
                     workspace,
                     watcher,
                     provenance,
                     proctor,
                     consent_uploaded: false,
                     last_snapshot_at: None,
+                    snapshots: Vec::new(),
                 },
             );
 
@@ -426,12 +432,14 @@ impl CatalogHandler for AppCatalogHandler {
                     difficulty,
                     generator_cli,
                     scaffolding: false,
+                    submitted: false,
                     workspace,
                     watcher,
                     provenance,
                     proctor,
                     consent_uploaded: false,
                     last_snapshot_at: None,
+                    snapshots: Vec::new(),
                 },
             );
 
@@ -834,12 +842,27 @@ impl WorkspaceHandler for AppWorkspaceHandler {
         access_token: &str,
         workspace_id: &str,
         tests_passed: Option<bool>,
-    ) -> std::result::Result<String, String> {
-        let (archive_id, patch, patch_sha, solution_tar_gz, provenance) = {
+    ) -> std::result::Result<SubmissionReportDto, String> {
+        let (
+            archive_id,
+            patch,
+            patch_sha,
+            solution_tar_gz,
+            provenance,
+            provenance_summary,
+            bulk_inserts,
+            proctor_enabled,
+            proctor_anomalies,
+            proctor_snapshots,
+        ) = {
             let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
             let entry = guard
                 .get_mut(workspace_id)
                 .ok_or_else(|| format!("Workspace `{workspace_id}` not loaded"))?;
+
+            if entry.submitted {
+                return Err("Solution has already been submitted once for this session".to_string());
+            }
 
             let patch = entry
                 .workspace
@@ -854,12 +877,54 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             let (tar_bytes, _sha) =
                 pack_dir_to_tar_gz(entry.workspace.root()).map_err(|e| format!("{e:#}"))?;
 
-            (entry.archive_id, patch, patch_sha, tar_bytes, signed)
+            let bulk_inserts = entry
+                .provenance
+                .events()
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        ProvenanceEvent::FileEditRecorded {
+                            attribution: EditAttribution::UnattributedBulkInsert,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            let provenance_summary = entry.provenance.summary(entry.workspace.base_commit());
+            let proctor_enabled = entry.proctor.is_some();
+            let proctor_anomalies = entry
+                .proctor
+                .as_ref()
+                .map(|p| {
+                    p.anomalies()
+                        .iter()
+                        .map(|a| format!("[{}] {}", a.detected_at.format("%H:%M:%S"), a.message))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let proctor_snapshots = entry.snapshots.clone();
+            entry.submitted = true;
+
+            (
+                entry.archive_id,
+                patch,
+                patch_sha,
+                tar_bytes,
+                signed,
+                provenance_summary,
+                bulk_inserts,
+                proctor_enabled,
+                proctor_anomalies,
+                proctor_snapshots,
+            )
         };
 
         let _ =
             archive_store::save_local_solution(archive_id, &patch, &solution_tar_gz, tests_passed);
 
+        let mut archive_status_message =
+            "Saved solution archive locally (~/.cobalt/archive)".to_string();
         if let Some(client) = &self.client {
             if !access_token.trim().is_empty() {
                 let req = SaveSolutionArchiveRequest {
@@ -872,11 +937,31 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 self.runtime
                     .block_on(client.save_solution_archive(access_token, archive_id, &req))
                     .map_err(|e| format!("Saved locally, but MinIO upload failed: {e:#}"))?;
-                return Ok("Saved starter + solution archive to MinIO & PostgreSQL".to_string());
+                archive_status_message =
+                    "Saved starter + solution archive to MinIO & PostgreSQL".to_string();
             }
         }
 
-        Ok("Saved solution archive locally (~/.cobalt/archive)".to_string())
+        let passed = tests_passed == Some(true);
+        let correctness = if passed { 100.0 } else { 0.0 };
+        let process = (100.0 - (bulk_inserts as f32 * 20.0)).max(40.0);
+        let integrity = (100.0 - (proctor_anomalies.len() as f32 * 15.0)).max(30.0);
+        let score = ScoreBreakdown::compute(correctness, process, integrity);
+
+        Ok(SubmissionReportDto {
+            archive_status_message,
+            tests_passed: passed,
+            test_duration_ms: 0,
+            test_output: String::new(),
+            correctness_score: score.correctness_and_perf,
+            process_score: score.process_and_provenance,
+            integrity_score: score.code_defense,
+            total_score: score.total,
+            provenance_summary,
+            proctor_enabled,
+            proctor_anomalies,
+            proctor_snapshots,
+        })
     }
 
     fn poll_proctor(&self, access_token: &str, workspace_id: &str) -> ProctorTickDto {
@@ -885,7 +970,14 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             return ProctorTickDto::default();
         };
 
-        let (ws_uuid, capture_due, consent_to_send, anomalies, total_anomalies) = {
+        let (
+            ws_uuid,
+            capture_due,
+            consent_to_send,
+            anomalies,
+            total_anomalies,
+            mut current_snapshots,
+        ) = {
             let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
             let Some(entry) = guard.get_mut(workspace_id) else {
                 return ProctorTickDto::default();
@@ -916,10 +1008,75 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             } else {
                 None
             };
-            (ws_uuid, due, consent_to_send, anomalies, total_anomalies)
+            (
+                ws_uuid,
+                due,
+                consent_to_send,
+                anomalies,
+                total_anomalies,
+                entry.snapshots.clone(),
+            )
         };
 
         let latest_warning = anomalies.last().map(|a| a.message.clone());
+
+        if capture_due {
+            match self.proctor_provider.capture_screenshot() {
+                Ok(Some(shot)) => {
+                    let snap_dir = default_proctor_cache_root().join(ws_uuid.to_string());
+                    let _ = std::fs::create_dir_all(&snap_dir);
+                    let ext = if shot.mime_type.contains("png") {
+                        "png"
+                    } else {
+                        "jpg"
+                    };
+                    let snap_path =
+                        snap_dir.join(format!("{}.{ext}", sample.captured_at.timestamp_millis()));
+                    if std::fs::write(&snap_path, &shot.bytes).is_ok() {
+                        let item = ProctorSnapshotItemDto {
+                            local_path: snap_path,
+                            captured_at: sample.captured_at.format("%H:%M:%S UTC").to_string(),
+                            active_app: sample.active_app.clone(),
+                            display_count: sample.display_count,
+                        };
+                        let mut guard =
+                            self.workspaces.lock().expect("workspace registry poisoned");
+                        if let Some(entry) = guard.get_mut(workspace_id) {
+                            entry.snapshots.push(item.clone());
+                            current_snapshots = entry.snapshots.clone();
+                        }
+                    }
+
+                    if let Some(client) = self.client.clone() {
+                        if !access_token.trim().is_empty() {
+                            let token = access_token.to_string();
+                            let req = ProctorSnapshotUploadRequest {
+                                workspace_id: ws_uuid,
+                                captured_at: sample.captured_at,
+                                display_count: sample.display_count,
+                                active_app: sample.active_app.clone(),
+                                active_window_title: sample.active_window_title.clone(),
+                                mime_type: shot.mime_type,
+                                image_base64: BASE64.encode(&shot.bytes),
+                                sha256_hex: shot.sha256_hex,
+                            };
+                            self.runtime.spawn(async move {
+                                if let Err(err) = client.upload_proctor_snapshot(&token, &req).await
+                                {
+                                    tracing::warn!(error = %err, "failed uploading proctor snapshot");
+                                }
+                            });
+                        }
+                    }
+                }
+                Ok(None) => {
+                    tracing::warn!("proctor screenshot capture returned None");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "proctor screenshot capture failed");
+                }
+            }
+        }
 
         if let Some(client) = self.client.clone() {
             if !access_token.trim().is_empty() {
@@ -930,37 +1087,19 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                     samples: vec![sample.clone()],
                     anomalies,
                 };
-                let client_events = client.clone();
-                let token_events = token.clone();
                 self.runtime.spawn(async move {
-                    let _ = client_events
-                        .upload_proctor_events(&token_events, &batch)
-                        .await;
+                    if let Err(err) = client.upload_proctor_events(&token, &batch).await {
+                        tracing::warn!(error = %err, "failed uploading proctor events");
+                    }
                 });
-
-                if capture_due {
-                    let provider = self.proctor_provider.clone();
-                    self.runtime.spawn(async move {
-                        let shot_res =
-                            tokio::task::spawn_blocking(move || provider.capture_screenshot())
-                                .await;
-                        if let Ok(Ok(Some(shot))) = shot_res {
-                            let req = ProctorSnapshotUploadRequest {
-                                workspace_id: ws_uuid,
-                                captured_at: sample.captured_at,
-                                display_count: sample.display_count,
-                                active_app: sample.active_app,
-                                active_window_title: sample.active_window_title,
-                                mime_type: shot.mime_type,
-                                image_base64: BASE64.encode(&shot.bytes),
-                                sha256_hex: shot.sha256_hex,
-                            };
-                            let _ = client.upload_proctor_snapshot(&token, &req).await;
-                        }
-                    });
-                }
             }
         }
+
+        let perm_note = if !perm.screen_recording_granted {
+            " · snapshots off (no permission)"
+        } else {
+            ""
+        };
 
         ProctorTickDto {
             enabled: true,
@@ -968,17 +1107,27 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             anomaly_count: total_anomalies,
             latest_warning,
             status_label: format!(
-                "Proctor: {} {} · {} flags",
+                "Proctor: {} {} · {} flags · {} shots{perm_note}",
                 sample.display_count,
                 if sample.display_count == 1 {
                     "display"
                 } else {
                     "displays"
                 },
-                total_anomalies
+                total_anomalies,
+                current_snapshots.len()
             ),
+            snapshots: current_snapshots,
         }
     }
+}
+
+fn default_proctor_cache_root() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join(".cobalt").join("proctor")
 }
 
 fn build_proctor_engine(
