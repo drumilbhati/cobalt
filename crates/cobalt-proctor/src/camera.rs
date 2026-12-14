@@ -445,8 +445,14 @@ fn run_camera_loop(
     let mut object_detector = None;
     let mut head_pose_estimator = None;
 
-    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
-    let mut camera = match Camera::new(CameraIndex::Index(0), requested) {
+    let requested =
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    let mut camera = match Camera::new(CameraIndex::Index(0), requested).or_else(|_| {
+        Camera::new(
+            CameraIndex::Index(0),
+            RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
+        )
+    }) {
         Ok(cam) => cam,
         Err(err) => {
             let _ = tx.send(CameraSample {

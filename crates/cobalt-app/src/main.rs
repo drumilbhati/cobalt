@@ -148,6 +148,7 @@ struct LoadedWorkspace {
     provenance: ProvenanceEngine,
     proctor: Option<ProctorEngine>,
     camera_proctor: Option<cobalt_proctor::camera::CameraProctorHandle>,
+    last_camera_status: Option<String>,
     consent_uploaded: bool,
     last_snapshot_at: Option<Instant>,
     snapshots: Vec<ProctorSnapshotItemDto>,
@@ -250,6 +251,9 @@ impl CatalogHandler for AppCatalogHandler {
         );
 
         let camera_proctor = start_camera_proctor_if_enabled(&self.runtime, proctor.as_ref());
+        let initial_cam_status = camera_proctor
+            .as_ref()
+            .map(|_| "cam: starting...".to_string());
 
         self.workspaces
             .lock()
@@ -269,6 +273,7 @@ impl CatalogHandler for AppCatalogHandler {
                     provenance,
                     proctor,
                     camera_proctor,
+                    last_camera_status: initial_cam_status,
                     consent_uploaded: false,
                     last_snapshot_at: None,
                     snapshots: Vec::new(),
@@ -425,6 +430,9 @@ impl CatalogHandler for AppCatalogHandler {
         );
 
         let camera_proctor = start_camera_proctor_if_enabled(&self.runtime, proctor.as_ref());
+        let initial_cam_status = camera_proctor
+            .as_ref()
+            .map(|_| "cam: starting...".to_string());
 
         self.workspaces
             .lock()
@@ -444,6 +452,7 @@ impl CatalogHandler for AppCatalogHandler {
                     provenance,
                     proctor,
                     camera_proctor,
+                    last_camera_status: initial_cam_status,
                     consent_uploaded: false,
                     last_snapshot_at: None,
                     snapshots: Vec::new(),
@@ -988,6 +997,7 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             total_anomalies,
             mut current_snapshots,
             camera_sample,
+            cam_status_note,
         ) = {
             let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
             let Some(entry) = guard.get_mut(workspace_id) else {
@@ -997,6 +1007,19 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 .camera_proctor
                 .as_ref()
                 .and_then(|cam| cam.poll_latest());
+            if let Some(cam) = cam_sample.as_ref() {
+                if let Some(err) = cam.error.as_deref() {
+                    tracing::warn!(error = %err, "camera proctor status");
+                    entry.last_camera_status = Some(format!("cam: {err}"));
+                } else if cam.camera_available {
+                    entry.last_camera_status = Some(format!(
+                        "cam: on ({} {})",
+                        cam.face_count,
+                        if cam.face_count == 1 { "face" } else { "faces" }
+                    ));
+                }
+            }
+            let cam_status_note = entry.last_camera_status.clone();
             let Some(engine) = entry.proctor.as_mut() else {
                 return ProctorTickDto::default();
             };
@@ -1034,6 +1057,7 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 total_anomalies,
                 entry.snapshots.clone(),
                 cam_sample,
+                cam_status_note,
             )
         };
 
@@ -1176,6 +1200,9 @@ impl WorkspaceHandler for AppWorkspaceHandler {
         } else {
             ""
         };
+        let cam_note = cam_status_note
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
 
         ProctorTickDto {
             enabled: true,
@@ -1183,7 +1210,7 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             anomaly_count: total_anomalies,
             latest_warning,
             status_label: format!(
-                "Proctor: {} {} · {} flags · {} shots{perm_note}",
+                "Proctor: {} {} · {} flags · {} shots{perm_note}{cam_note}",
                 sample.display_count,
                 if sample.display_count == 1 {
                     "display"
