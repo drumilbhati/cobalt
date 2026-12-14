@@ -24,6 +24,8 @@
   <string>1</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Cobalt uses your camera during opt-in proctored assessments to verify candidate presence.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

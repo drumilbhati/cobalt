@@ -12,6 +12,7 @@ impl ProctorProvider for LinuxProctorProvider {
     fn permission_status(&self) -> ProctorPermissionStatus {
         ProctorPermissionStatus {
             screen_recording_granted: true,
+            camera_permission_granted: true,
             can_prompt: false,
             platform_note: "Linux desktop capture uses grim (Wayland) or scrot/import (X11)."
                 .to_string(),

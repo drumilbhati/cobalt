@@ -1081,10 +1081,16 @@ async fn post_proctor_snapshot(
         .await
         .map_err(ApiError::internal)?;
 
+    let source = if body.source.trim().eq_ignore_ascii_case("camera") {
+        "camera"
+    } else {
+        "screen"
+    };
+
     sqlx::query(
         "INSERT INTO proctor_snapshots
-         (id, workspace_id, user_id, object_key, sha256_hex, mime_type, display_count, active_app, active_window_title, captured_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         (id, workspace_id, user_id, object_key, sha256_hex, mime_type, display_count, active_app, active_window_title, source, captured_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(snap_id)
     .bind(body.workspace_id)
@@ -1095,6 +1101,7 @@ async fn post_proctor_snapshot(
     .bind(body.display_count as i32)
     .bind(&body.active_app)
     .bind(&body.active_window_title)
+    .bind(source)
     .bind(body.captured_at)
     .execute(&state.pool)
     .await
@@ -1113,6 +1120,7 @@ async fn post_proctor_snapshot(
         active_window_title: body.active_window_title,
         sha256_hex: computed_sha,
         download_url,
+        source: source.to_string(),
     }))
 }
 
@@ -1153,7 +1161,7 @@ async fn get_proctor_report(
     }
 
     let snap_rows = sqlx::query(
-        "SELECT id, object_key, sha256_hex, display_count, active_app, active_window_title, captured_at
+        "SELECT id, object_key, sha256_hex, display_count, active_app, active_window_title, source, captured_at
          FROM proctor_snapshots
          WHERE workspace_id = $1 AND user_id = $2
          ORDER BY captured_at ASC",
@@ -1179,6 +1187,7 @@ async fn get_proctor_report(
             active_window_title: row.get("active_window_title"),
             sha256_hex: row.get("sha256_hex"),
             download_url,
+            source: row.get("source"),
         });
     }
 

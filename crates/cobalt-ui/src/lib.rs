@@ -45,6 +45,7 @@ pub trait CatalogHandler: Send + Sync + 'static {
     fn proctor_permission_status(&self) -> ProctorPermissionStatus {
         ProctorPermissionStatus {
             screen_recording_granted: true,
+            camera_permission_granted: true,
             can_prompt: false,
             platform_note: "Proctoring ready.".to_string(),
         }
@@ -276,13 +277,14 @@ pub trait WorkspaceHandler: Send + Sync + 'static {
     }
 }
 
-/// Captured proctoring screenshot saved locally (and uploaded to Neon Object Storage).
+/// Captured proctoring screenshot or webcam frame saved locally (and uploaded to Neon Object Storage).
 #[derive(Debug, Clone)]
 pub struct ProctorSnapshotItemDto {
     pub local_path: PathBuf,
     pub captured_at: String,
     pub active_app: String,
     pub display_count: u32,
+    pub source: String,
 }
 
 /// Live proctoring telemetry summary returned to `WorkspaceView` on each poll tick.

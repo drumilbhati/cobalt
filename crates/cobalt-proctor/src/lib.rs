@@ -17,6 +17,7 @@ use image::ImageFormat;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub mod camera;
 #[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "linux")]
@@ -74,6 +75,8 @@ pub struct ProctorEngine {
     samples: Vec<ProctorSample>,
     anomalies: Vec<ProctorAnomaly>,
     consecutive_unfocused: u32,
+    consecutive_no_face: u32,
+    consecutive_multi_face: u32,
     last_flagged_at: HashMap<&'static str, DateTime<Utc>>,
 }
 
@@ -86,6 +89,8 @@ impl ProctorEngine {
             samples: Vec::new(),
             anomalies: Vec::new(),
             consecutive_unfocused: 0,
+            consecutive_no_face: 0,
+            consecutive_multi_face: 0,
             last_flagged_at: HashMap::new(),
         }
     }
@@ -204,6 +209,88 @@ impl ProctorEngine {
         emitted
     }
 
+    /// Evaluates one low-FPS camera observation using temporal smoothing
+    /// (requires 2 consecutive ticks before flagging) and returns any new anomalies.
+    pub fn record_camera_sample(
+        &mut self,
+        cam: &camera::CameraSample,
+        latest_os_sample: Option<&ProctorSample>,
+    ) -> Vec<ProctorAnomaly> {
+        if !self.is_active() || !self.config.capture_camera {
+            return Vec::new();
+        }
+
+        let synthetic_sample = latest_os_sample.cloned().unwrap_or_else(|| ProctorSample {
+            captured_at: cam.captured_at,
+            active_app: "Webcam".to_string(),
+            active_window_title: "Camera Proctor".to_string(),
+            display_count: 1,
+            running_processes: Vec::new(),
+            cobalt_in_focus: true,
+        });
+        let mut sample_for_event = synthetic_sample;
+        sample_for_event.captured_at = cam.captured_at;
+
+        let mut emitted = Vec::new();
+
+        if !cam.permission_granted {
+            if let Some(a) = self.maybe_emit(
+                "camera_permission_revoked",
+                ProctorAnomalyKind::CameraPermissionRevoked,
+                ProctorAnomalySeverity::Flag,
+                cam.error
+                    .clone()
+                    .unwrap_or_else(|| "Camera permission denied or revoked.".to_string()),
+                &sample_for_event,
+            ) {
+                emitted.push(a);
+            }
+            return emitted;
+        }
+
+        if !cam.camera_available {
+            return emitted;
+        }
+
+        if cam.face_count == 0 {
+            self.consecutive_no_face += 1;
+            self.consecutive_multi_face = 0;
+            if self.consecutive_no_face >= 2 {
+                if let Some(a) = self.maybe_emit(
+                    "no_face_detected",
+                    ProctorAnomalyKind::NoFaceDetected,
+                    ProctorAnomalySeverity::Warning,
+                    format!(
+                        "No face detected in webcam for {} consecutive checks.",
+                        self.consecutive_no_face
+                    ),
+                    &sample_for_event,
+                ) {
+                    emitted.push(a);
+                }
+            }
+        } else if cam.face_count >= 2 {
+            self.consecutive_multi_face += 1;
+            self.consecutive_no_face = 0;
+            if self.consecutive_multi_face >= 2 {
+                if let Some(a) = self.maybe_emit(
+                    "multiple_faces",
+                    ProctorAnomalyKind::MultipleFaces,
+                    ProctorAnomalySeverity::Flag,
+                    format!("Multiple faces ({}) detected in webcam.", cam.face_count),
+                    &sample_for_event,
+                ) {
+                    emitted.push(a);
+                }
+            }
+        } else {
+            self.consecutive_no_face = 0;
+            self.consecutive_multi_face = 0;
+        }
+
+        emitted
+    }
+
     fn maybe_emit(
         &mut self,
         dedupe_key: &'static str,
@@ -289,6 +376,7 @@ mod tests {
                 max_allowed_displays: 1,
                 flag_disallowed_processes: true,
                 capture_screenshots: true,
+                capture_camera: false,
             },
             ProctorConsentRecord {
                 consented: true,
@@ -296,6 +384,8 @@ mod tests {
                 mode: SessionMode::B2bAssessment,
                 capture_screenshots: true,
                 screen_recording_granted: true,
+                capture_camera: false,
+                camera_permission_granted: false,
             },
         );
 
@@ -324,5 +414,53 @@ mod tests {
         assert_eq!(shot.mime_type, "image/jpeg");
         assert!(!shot.bytes.is_empty());
         assert_eq!(shot.sha256_hex.len(), 64);
+    }
+
+    #[test]
+    fn evaluates_camera_anomalies_with_temporal_debounce() {
+        let mut engine = ProctorEngine::new(
+            Uuid::new_v4(),
+            ProctorConfig {
+                enabled: true,
+                capture_camera: true,
+                ..ProctorConfig::default()
+            },
+            ProctorConsentRecord {
+                consented: true,
+                consented_at: Utc::now(),
+                mode: SessionMode::B2bAssessment,
+                capture_screenshots: true,
+                screen_recording_granted: true,
+                capture_camera: true,
+                camera_permission_granted: true,
+            },
+        );
+
+        let cam_tick = |offset_secs: i64, face_count: usize| camera::CameraSample {
+            captured_at: Utc::now() + Duration::seconds(offset_secs),
+            face_count,
+            camera_available: true,
+            permission_granted: true,
+            jpeg_bytes: None,
+            sha256_hex: None,
+            error: None,
+        };
+
+        // First missing-face tick is debounced.
+        assert!(engine
+            .record_camera_sample(&cam_tick(0, 0), None)
+            .is_empty());
+        // Second consecutive missing-face tick triggers NoFaceDetected.
+        let second = engine.record_camera_sample(&cam_tick(3, 0), None);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].kind, ProctorAnomalyKind::NoFaceDetected);
+
+        // First multi-face tick is debounced; second triggers MultipleFaces.
+        assert!(engine
+            .record_camera_sample(&cam_tick(6, 2), None)
+            .is_empty());
+        let fourth = engine.record_camera_sample(&cam_tick(9, 2), None);
+        assert_eq!(fourth.len(), 1);
+        assert_eq!(fourth[0].kind, ProctorAnomalyKind::MultipleFaces);
     }
 }

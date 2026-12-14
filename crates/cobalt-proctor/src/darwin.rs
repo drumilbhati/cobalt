@@ -25,6 +25,7 @@ impl ProctorProvider for DarwinProctorProvider {
         let granted = unsafe { CGPreflightScreenCaptureAccess() };
         ProctorPermissionStatus {
             screen_recording_granted: granted,
+            camera_permission_granted: true,
             can_prompt: true,
             platform_note: if granted {
                 "macOS Screen Recording access granted.".to_string()
@@ -40,6 +41,7 @@ impl ProctorProvider for DarwinProctorProvider {
         let granted = unsafe { CGRequestScreenCaptureAccess() };
         ProctorPermissionStatus {
             screen_recording_granted: granted,
+            camera_permission_granted: true,
             can_prompt: true,
             platform_note: if granted {
                 "macOS Screen Recording access granted.".to_string()

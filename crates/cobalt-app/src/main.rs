@@ -147,6 +147,7 @@ struct LoadedWorkspace {
     watcher: Option<WorkspaceWatcher>,
     provenance: ProvenanceEngine,
     proctor: Option<ProctorEngine>,
+    camera_proctor: Option<cobalt_proctor::camera::CameraProctorHandle>,
     consent_uploaded: bool,
     last_snapshot_at: Option<Instant>,
     snapshots: Vec<ProctorSnapshotItemDto>,
@@ -248,6 +249,8 @@ impl CatalogHandler for AppCatalogHandler {
             workspace.base_commit().to_string(),
         );
 
+        let camera_proctor = start_camera_proctor_if_enabled(&self.runtime, proctor.as_ref());
+
         self.workspaces
             .lock()
             .expect("workspace registry poisoned")
@@ -265,6 +268,7 @@ impl CatalogHandler for AppCatalogHandler {
                     watcher,
                     provenance,
                     proctor,
+                    camera_proctor,
                     consent_uploaded: false,
                     last_snapshot_at: None,
                     snapshots: Vec::new(),
@@ -420,6 +424,8 @@ impl CatalogHandler for AppCatalogHandler {
             workspace.base_commit().to_string(),
         );
 
+        let camera_proctor = start_camera_proctor_if_enabled(&self.runtime, proctor.as_ref());
+
         self.workspaces
             .lock()
             .expect("workspace registry poisoned")
@@ -437,6 +443,7 @@ impl CatalogHandler for AppCatalogHandler {
                     watcher,
                     provenance,
                     proctor,
+                    camera_proctor,
                     consent_uploaded: false,
                     last_snapshot_at: None,
                     snapshots: Vec::new(),
@@ -905,6 +912,9 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 .unwrap_or_default();
             let proctor_snapshots = entry.snapshots.clone();
             entry.submitted = true;
+            if let Some(cam) = entry.camera_proctor.take() {
+                cam.stop();
+            }
 
             (
                 entry.archive_id,
@@ -977,16 +987,24 @@ impl WorkspaceHandler for AppWorkspaceHandler {
             anomalies,
             total_anomalies,
             mut current_snapshots,
+            camera_sample,
         ) = {
             let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
             let Some(entry) = guard.get_mut(workspace_id) else {
                 return ProctorTickDto::default();
             };
+            let cam_sample = entry
+                .camera_proctor
+                .as_ref()
+                .and_then(|cam| cam.poll_latest());
             let Some(engine) = entry.proctor.as_mut() else {
                 return ProctorTickDto::default();
             };
 
-            let anomalies = engine.record_sample(sample.clone(), perm.screen_recording_granted);
+            let mut anomalies = engine.record_sample(sample.clone(), perm.screen_recording_granted);
+            if let Some(cam) = cam_sample.as_ref() {
+                anomalies.extend(engine.record_camera_sample(cam, Some(&sample)));
+            }
             let total_anomalies = engine.anomalies().len();
             let ws_uuid = engine.workspace_id();
             let capture_screenshots = engine.config().capture_screenshots
@@ -1015,8 +1033,53 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 anomalies,
                 total_anomalies,
                 entry.snapshots.clone(),
+                cam_sample,
             )
         };
+
+        if let Some(cam) = camera_sample {
+            if let (Some(bytes), Some(sha)) = (cam.jpeg_bytes, cam.sha256_hex) {
+                let snap_dir = default_proctor_cache_root().join(ws_uuid.to_string());
+                let _ = std::fs::create_dir_all(&snap_dir);
+                let cam_path =
+                    snap_dir.join(format!("cam_{}.jpg", cam.captured_at.timestamp_millis()));
+                if std::fs::write(&cam_path, &bytes).is_ok() {
+                    let item = ProctorSnapshotItemDto {
+                        local_path: cam_path,
+                        captured_at: cam.captured_at.format("%H:%M:%S UTC").to_string(),
+                        active_app: format!("Webcam ({} face(s))", cam.face_count),
+                        display_count: sample.display_count,
+                        source: "camera".to_string(),
+                    };
+                    let mut guard = self.workspaces.lock().expect("workspace registry poisoned");
+                    if let Some(entry) = guard.get_mut(workspace_id) {
+                        entry.snapshots.push(item);
+                        current_snapshots = entry.snapshots.clone();
+                    }
+                }
+                if let Some(client) = self.client.clone() {
+                    if !access_token.trim().is_empty() {
+                        let token = access_token.to_string();
+                        let req = ProctorSnapshotUploadRequest {
+                            workspace_id: ws_uuid,
+                            captured_at: cam.captured_at,
+                            display_count: sample.display_count,
+                            active_app: format!("Webcam ({} face(s))", cam.face_count),
+                            active_window_title: "Camera Proctor".to_string(),
+                            mime_type: "image/jpeg".to_string(),
+                            image_base64: BASE64.encode(&bytes),
+                            sha256_hex: sha,
+                            source: "camera".to_string(),
+                        };
+                        self.runtime.spawn(async move {
+                            if let Err(err) = client.upload_proctor_snapshot(&token, &req).await {
+                                tracing::warn!(error = %err, "failed uploading camera proctor snapshot");
+                            }
+                        });
+                    }
+                }
+            }
+        }
 
         let latest_warning = anomalies.last().map(|a| a.message.clone());
 
@@ -1038,6 +1101,7 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                             captured_at: sample.captured_at.format("%H:%M:%S UTC").to_string(),
                             active_app: sample.active_app.clone(),
                             display_count: sample.display_count,
+                            source: "screen".to_string(),
                         };
                         let mut guard =
                             self.workspaces.lock().expect("workspace registry poisoned");
@@ -1059,6 +1123,7 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                                 mime_type: shot.mime_type,
                                 image_base64: BASE64.encode(&shot.bytes),
                                 sha256_hex: shot.sha256_hex,
+                                source: "screen".to_string(),
                             };
                             self.runtime.spawn(async move {
                                 if let Err(err) = client.upload_proctor_snapshot(&token, &req).await
@@ -1138,9 +1203,57 @@ fn build_proctor_engine(
     let config = ProctorConfig {
         enabled: true,
         capture_screenshots: consent.capture_screenshots,
+        capture_camera: consent.capture_camera,
         ..ProctorConfig::default()
     };
     Some(ProctorEngine::new(workspace_id, config, consent))
+}
+
+fn default_models_cache_root() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    home.join(".cobalt").join("models")
+}
+
+fn start_camera_proctor_if_enabled(
+    runtime: &Arc<Runtime>,
+    proctor: Option<&ProctorEngine>,
+) -> Option<cobalt_proctor::camera::CameraProctorHandle> {
+    let engine = proctor?;
+    if !engine.is_active() || !engine.config().capture_camera {
+        return None;
+    }
+
+    let model_path = default_models_cache_root().join(cobalt_proctor::camera::FACE_MODEL_FILENAME);
+    if !model_path.is_file() {
+        let dest = model_path.clone();
+        runtime.spawn(async move {
+            if let Some(parent) = dest.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            match reqwest::get(cobalt_proctor::camera::FACE_MODEL_URL).await {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(bytes) = resp.bytes().await {
+                        let _ = tokio::fs::write(&dest, &bytes).await;
+                    }
+                }
+                Ok(resp) => {
+                    tracing::warn!(status = %resp.status(), "failed to download face detection ONNX model");
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to download face detection ONNX model");
+                }
+            }
+        });
+    }
+
+    Some(cobalt_proctor::camera::CameraProctorHandle::start(
+        Some(model_path),
+        Duration::from_secs(3),
+        Duration::from_secs(30),
+    ))
 }
 
 fn archetype_str(a: ProblemArchetype) -> &'static str {

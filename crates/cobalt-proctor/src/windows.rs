@@ -21,6 +21,7 @@ impl ProctorProvider for WindowsProctorProvider {
     fn permission_status(&self) -> ProctorPermissionStatus {
         ProctorPermissionStatus {
             screen_recording_granted: true,
+            camera_permission_granted: true,
             can_prompt: false,
             platform_note: "Windows desktop capture active.".to_string(),
         }

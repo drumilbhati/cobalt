@@ -360,6 +360,8 @@ pub struct ProctorConfig {
     pub max_allowed_displays: u32,
     pub flag_disallowed_processes: bool,
     pub capture_screenshots: bool,
+    #[serde(default)]
+    pub capture_camera: bool,
 }
 
 impl Default for ProctorConfig {
@@ -371,6 +373,7 @@ impl Default for ProctorConfig {
             max_allowed_displays: 1,
             flag_disallowed_processes: true,
             capture_screenshots: true,
+            capture_camera: false,
         }
     }
 }
@@ -383,6 +386,10 @@ pub struct ProctorConsentRecord {
     pub mode: SessionMode,
     pub capture_screenshots: bool,
     pub screen_recording_granted: bool,
+    #[serde(default)]
+    pub capture_camera: bool,
+    #[serde(default)]
+    pub camera_permission_granted: bool,
 }
 
 /// OS-level proctoring metadata snapshot captured at a polling tick.
@@ -404,6 +411,9 @@ pub enum ProctorAnomalyKind {
     ExternalWindowFocus,
     DisallowedProcess,
     CapturePermissionRevoked,
+    NoFaceDetected,
+    MultipleFaces,
+    CameraPermissionRevoked,
 }
 
 /// Severity of a proctoring anomaly.
@@ -434,7 +444,11 @@ pub struct ProctorBatchRequest {
     pub anomalies: Vec<ProctorAnomaly>,
 }
 
-/// Low-FPS screen snapshot upload payload sent to `POST /v1/proctor/snapshots`.
+fn default_snapshot_source() -> String {
+    "screen".to_string()
+}
+
+/// Low-FPS screen or camera snapshot upload payload sent to `POST /v1/proctor/snapshots`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProctorSnapshotUploadRequest {
     pub workspace_id: Uuid,
@@ -445,6 +459,8 @@ pub struct ProctorSnapshotUploadRequest {
     pub mime_type: String,
     pub image_base64: String,
     pub sha256_hex: String,
+    #[serde(default = "default_snapshot_source")]
+    pub source: String,
 }
 
 /// Persisted snapshot entry returned by `GET /v1/proctor/{workspace_id}`.
@@ -457,6 +473,8 @@ pub struct ProctorSnapshotSummary {
     pub active_window_title: String,
     pub sha256_hex: String,
     pub download_url: String,
+    #[serde(default = "default_snapshot_source")]
+    pub source: String,
 }
 
 /// Full proctoring timeline & presigned snapshots for a workspace session.
@@ -468,10 +486,12 @@ pub struct ProctorSessionReport {
     pub snapshots: Vec<ProctorSnapshotSummary>,
 }
 
-/// Pre-flight OS screen-capture permission status shown in the Consent modal.
+/// Pre-flight OS screen-capture and camera permission status shown in the Consent modal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProctorPermissionStatus {
     pub screen_recording_granted: bool,
+    #[serde(default)]
+    pub camera_permission_granted: bool,
     pub can_prompt: bool,
     pub platform_note: String,
 }

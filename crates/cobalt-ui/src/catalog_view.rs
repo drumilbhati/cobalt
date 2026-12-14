@@ -99,6 +99,7 @@ pub struct CatalogView {
     pending_launch: Option<PendingLaunchAction>,
     permission_status: Option<ProctorPermissionStatus>,
     consent_screenshots: bool,
+    consent_camera: bool,
     topics: Vec<TopicDefinition>,
     categories: Vec<String>,
     selected_category: String,
@@ -259,6 +260,7 @@ impl CatalogView {
             pending_launch: None,
             permission_status: None,
             consent_screenshots: true,
+            consent_camera: true,
             topics,
             categories,
             selected_category: "All".to_string(),
@@ -1723,6 +1725,7 @@ impl CatalogView {
             .clone()
             .unwrap_or(ProctorPermissionStatus {
                 screen_recording_granted: false,
+                camera_permission_granted: false,
                 can_prompt: false,
                 platform_note: String::new(),
             });
@@ -1904,6 +1907,27 @@ impl CatalogView {
                                                     !this.consent_screenshots;
                                                 cx.notify();
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("toggle-consent-camera")
+                                            .xsmall()
+                                            .custom(snapshot_toggle_variant)
+                                            .rounded(radius::SM)
+                                            .border_1()
+                                            .border_color(if self.consent_camera {
+                                                colors::accent()
+                                            } else {
+                                                colors::border_subtle()
+                                            })
+                                            .label(if self.consent_camera {
+                                                "Camera: On"
+                                            } else {
+                                                "Camera: Off"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.consent_camera = !this.consent_camera;
+                                                cx.notify();
+                                            })),
                                     ),
                             )
                         })
@@ -1939,16 +1963,23 @@ impl CatalogView {
                                                 .map(|s| s.mode)
                                                 .unwrap_or(SessionMode::B2cPractice);
                                             let capture = is_b2b || this.consent_screenshots;
+                                            let capture_camera = is_b2b || this.consent_camera;
                                             let granted = this
                                                 .permission_status
                                                 .as_ref()
                                                 .is_some_and(|p| p.screen_recording_granted);
+                                            let cam_granted = this
+                                                .permission_status
+                                                .as_ref()
+                                                .is_some_and(|p| p.camera_permission_granted);
                                             let consent = ProctorConsentRecord {
                                                 consented: true,
                                                 consented_at: Utc::now(),
                                                 mode,
                                                 capture_screenshots: capture,
                                                 screen_recording_granted: granted,
+                                                capture_camera,
+                                                camera_permission_granted: cam_granted,
                                             };
                                             this.pending_launch = None;
                                             match pending.clone() {

@@ -2369,7 +2369,15 @@ impl WorkspaceView {
                                                                     .font_family(cx.theme().mono_font_family.clone())
                                                                     .text_size(type_scale::META)
                                                                     .text_color(colors::text_primary())
-                                                                    .child(snap.captured_at.clone()),
+                                                                    .child(format!(
+                                                                        "[{}] {}",
+                                                                        if snap.source.eq_ignore_ascii_case("camera") {
+                                                                            "Camera"
+                                                                        } else {
+                                                                            "Screen"
+                                                                        },
+                                                                        snap.captured_at
+                                                                    )),
                                                             )
                                                             .child(
                                                                 div()
