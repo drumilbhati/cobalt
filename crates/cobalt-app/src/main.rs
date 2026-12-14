@@ -1044,10 +1044,19 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                 let cam_path =
                     snap_dir.join(format!("cam_{}.jpg", cam.captured_at.timestamp_millis()));
                 if std::fs::write(&cam_path, &bytes).is_ok() {
+                    let mut tags = vec![format!("{} face(s)", cam.face_count)];
+                    if cam.phone_detected {
+                        tags.push("phone".to_string());
+                    }
+                    if cam.gaze_away {
+                        tags.push("gaze away".to_string());
+                    }
+                    let cam_label = format!("Webcam ({})", tags.join(" · "));
+
                     let item = ProctorSnapshotItemDto {
                         local_path: cam_path,
                         captured_at: cam.captured_at.format("%H:%M:%S UTC").to_string(),
-                        active_app: format!("Webcam ({} face(s))", cam.face_count),
+                        active_app: cam_label.clone(),
                         display_count: sample.display_count,
                         source: "camera".to_string(),
                     };
@@ -1056,26 +1065,28 @@ impl WorkspaceHandler for AppWorkspaceHandler {
                         entry.snapshots.push(item);
                         current_snapshots = entry.snapshots.clone();
                     }
-                }
-                if let Some(client) = self.client.clone() {
-                    if !access_token.trim().is_empty() {
-                        let token = access_token.to_string();
-                        let req = ProctorSnapshotUploadRequest {
-                            workspace_id: ws_uuid,
-                            captured_at: cam.captured_at,
-                            display_count: sample.display_count,
-                            active_app: format!("Webcam ({} face(s))", cam.face_count),
-                            active_window_title: "Camera Proctor".to_string(),
-                            mime_type: "image/jpeg".to_string(),
-                            image_base64: BASE64.encode(&bytes),
-                            sha256_hex: sha,
-                            source: "camera".to_string(),
-                        };
-                        self.runtime.spawn(async move {
-                            if let Err(err) = client.upload_proctor_snapshot(&token, &req).await {
-                                tracing::warn!(error = %err, "failed uploading camera proctor snapshot");
-                            }
-                        });
+                    if let Some(client) = self.client.clone() {
+                        if !access_token.trim().is_empty() {
+                            let token = access_token.to_string();
+                            let req = ProctorSnapshotUploadRequest {
+                                workspace_id: ws_uuid,
+                                captured_at: cam.captured_at,
+                                display_count: sample.display_count,
+                                active_app: cam_label,
+                                active_window_title: "Camera Proctor".to_string(),
+                                mime_type: "image/jpeg".to_string(),
+                                image_base64: BASE64.encode(&bytes),
+                                sha256_hex: sha,
+                                source: "camera".to_string(),
+                            };
+                            self.runtime.spawn(async move {
+                                if let Err(err) =
+                                    client.upload_proctor_snapshot(&token, &req).await
+                                {
+                                    tracing::warn!(error = %err, "failed uploading camera proctor snapshot");
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -1226,31 +1237,55 @@ fn start_camera_proctor_if_enabled(
         return None;
     }
 
-    let model_path = default_models_cache_root().join(cobalt_proctor::camera::FACE_MODEL_FILENAME);
-    if !model_path.is_file() {
-        let dest = model_path.clone();
-        runtime.spawn(async move {
-            if let Some(parent) = dest.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            match reqwest::get(cobalt_proctor::camera::FACE_MODEL_URL).await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(bytes) = resp.bytes().await {
-                        let _ = tokio::fs::write(&dest, &bytes).await;
+    let models_dir = default_models_cache_root();
+    let face_model_path = models_dir.join(cobalt_proctor::camera::FACE_MODEL_FILENAME);
+    let object_model_path = models_dir.join(cobalt_proctor::camera::OBJECT_MODEL_FILENAME);
+    let head_pose_model_path = models_dir.join(cobalt_proctor::camera::HEAD_POSE_MODEL_FILENAME);
+
+    let downloads = [
+        (
+            face_model_path.clone(),
+            cobalt_proctor::camera::FACE_MODEL_URL,
+        ),
+        (
+            object_model_path.clone(),
+            cobalt_proctor::camera::OBJECT_MODEL_URL,
+        ),
+        (
+            head_pose_model_path.clone(),
+            cobalt_proctor::camera::HEAD_POSE_MODEL_URL,
+        ),
+    ];
+
+    for (dest, url) in downloads {
+        if !dest.is_file() {
+            runtime.spawn(async move {
+                if let Some(parent) = dest.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                match reqwest::get(url).await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await {
+                            let _ = tokio::fs::write(&dest, &bytes).await;
+                        }
+                    }
+                    Ok(resp) => {
+                        tracing::warn!(status = %resp.status(), url, "failed to download ONNX proctor model");
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, url, "failed to download ONNX proctor model");
                     }
                 }
-                Ok(resp) => {
-                    tracing::warn!(status = %resp.status(), "failed to download face detection ONNX model");
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to download face detection ONNX model");
-                }
-            }
-        });
+            });
+        }
     }
 
     Some(cobalt_proctor::camera::CameraProctorHandle::start(
-        Some(model_path),
+        cobalt_proctor::camera::CameraModelsConfig {
+            face_model_path: Some(face_model_path),
+            object_model_path: Some(object_model_path),
+            head_pose_model_path: Some(head_pose_model_path),
+        },
         Duration::from_secs(3),
         Duration::from_secs(30),
     ))

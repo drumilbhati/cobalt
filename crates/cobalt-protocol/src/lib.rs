@@ -413,6 +413,8 @@ pub enum ProctorAnomalyKind {
     CapturePermissionRevoked,
     NoFaceDetected,
     MultipleFaces,
+    PhoneDetected,
+    SustainedGazeAway,
     CameraPermissionRevoked,
 }
 

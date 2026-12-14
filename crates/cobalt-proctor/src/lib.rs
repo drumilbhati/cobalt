@@ -77,6 +77,8 @@ pub struct ProctorEngine {
     consecutive_unfocused: u32,
     consecutive_no_face: u32,
     consecutive_multi_face: u32,
+    consecutive_phone: u32,
+    consecutive_gaze_away: u32,
     last_flagged_at: HashMap<&'static str, DateTime<Utc>>,
 }
 
@@ -91,6 +93,8 @@ impl ProctorEngine {
             consecutive_unfocused: 0,
             consecutive_no_face: 0,
             consecutive_multi_face: 0,
+            consecutive_phone: 0,
+            consecutive_gaze_away: 0,
             last_flagged_at: HashMap::new(),
         }
     }
@@ -288,6 +292,52 @@ impl ProctorEngine {
             self.consecutive_multi_face = 0;
         }
 
+        if cam.phone_detected {
+            self.consecutive_phone += 1;
+            if self.consecutive_phone >= 2 {
+                if let Some(a) = self.maybe_emit(
+                    "phone_detected",
+                    ProctorAnomalyKind::PhoneDetected,
+                    ProctorAnomalySeverity::Flag,
+                    "Prohibited mobile device detected in webcam frame.".to_string(),
+                    &sample_for_event,
+                ) {
+                    emitted.push(a);
+                }
+            }
+        } else {
+            self.consecutive_phone = 0;
+        }
+
+        if cam.gaze_away {
+            self.consecutive_gaze_away += 1;
+            if self.consecutive_gaze_away >= 2 {
+                let severity = if sample_for_event.cobalt_in_focus {
+                    ProctorAnomalySeverity::Warning
+                } else {
+                    ProctorAnomalySeverity::Flag
+                };
+                let angle_note = match (cam.head_yaw_deg, cam.head_pitch_deg) {
+                    (Some(y), Some(p)) => format!(" (yaw {y:.0}°, pitch {p:.0}°)"),
+                    _ => String::new(),
+                };
+                if let Some(a) = self.maybe_emit(
+                    "sustained_gaze_away",
+                    ProctorAnomalyKind::SustainedGazeAway,
+                    severity,
+                    format!(
+                        "Sustained off-screen head pose detected for {} checks{angle_note}.",
+                        self.consecutive_gaze_away
+                    ),
+                    &sample_for_event,
+                ) {
+                    emitted.push(a);
+                }
+            }
+        } else {
+            self.consecutive_gaze_away = 0;
+        }
+
         emitted
     }
 
@@ -436,31 +486,51 @@ mod tests {
             },
         );
 
-        let cam_tick = |offset_secs: i64, face_count: usize| camera::CameraSample {
-            captured_at: Utc::now() + Duration::seconds(offset_secs),
-            face_count,
-            camera_available: true,
-            permission_granted: true,
-            jpeg_bytes: None,
-            sha256_hex: None,
-            error: None,
-        };
+        let cam_tick =
+            |offset_secs: i64, face_count: usize, phone_detected: bool, gaze_away: bool| {
+                camera::CameraSample {
+                    captured_at: Utc::now() + Duration::seconds(offset_secs),
+                    face_count,
+                    phone_detected,
+                    head_yaw_deg: if gaze_away { Some(42.0) } else { Some(0.0) },
+                    head_pitch_deg: Some(0.0),
+                    gaze_away,
+                    camera_available: true,
+                    permission_granted: true,
+                    jpeg_bytes: None,
+                    sha256_hex: None,
+                    error: None,
+                }
+            };
 
         // First missing-face tick is debounced.
         assert!(engine
-            .record_camera_sample(&cam_tick(0, 0), None)
+            .record_camera_sample(&cam_tick(0, 0, false, false), None)
             .is_empty());
         // Second consecutive missing-face tick triggers NoFaceDetected.
-        let second = engine.record_camera_sample(&cam_tick(3, 0), None);
+        let second = engine.record_camera_sample(&cam_tick(3, 0, false, false), None);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].kind, ProctorAnomalyKind::NoFaceDetected);
 
         // First multi-face tick is debounced; second triggers MultipleFaces.
         assert!(engine
-            .record_camera_sample(&cam_tick(6, 2), None)
+            .record_camera_sample(&cam_tick(6, 2, false, false), None)
             .is_empty());
-        let fourth = engine.record_camera_sample(&cam_tick(9, 2), None);
+        let fourth = engine.record_camera_sample(&cam_tick(9, 2, false, false), None);
         assert_eq!(fourth.len(), 1);
         assert_eq!(fourth[0].kind, ProctorAnomalyKind::MultipleFaces);
+
+        // Phone + gaze-away debounced on 1st tick, flagged on 2nd consecutive tick.
+        assert!(engine
+            .record_camera_sample(&cam_tick(12, 1, true, true), None)
+            .is_empty());
+        let sixth = engine.record_camera_sample(&cam_tick(15, 1, true, true), None);
+        assert_eq!(sixth.len(), 2);
+        assert!(sixth
+            .iter()
+            .any(|a| a.kind == ProctorAnomalyKind::PhoneDetected));
+        assert!(sixth
+            .iter()
+            .any(|a| a.kind == ProctorAnomalyKind::SustainedGazeAway));
     }
 }
